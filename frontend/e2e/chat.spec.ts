@@ -99,6 +99,19 @@ test.describe("asking and reading an answer", () => {
     await expect(page.getByText("Earlier messages were trimmed to fit")).toHaveCount(1);
   });
 
+  test("notes when earlier messages were summarised, instead of the trimmed note", async ({ page }) => {
+    const api = await openChat(page, (s) => s.streamAnswer({ text: "You get 25 days.", turnsTrimmed: 2, summarised: true }));
+    await ask(page, "And next year?");
+    await expect(page.getByText("You get 25 days.")).toBeVisible();
+    await expect(page.getByText("Earlier messages summarised to fit")).toBeVisible();
+    await expect(page.getByText("Earlier messages were trimmed to fit")).toHaveCount(0);
+
+    api.streamAnswer({ text: "Still 25 days." });
+    await ask(page, "And the year after?");
+    await expect(page.getByText("Still 25 days.")).toBeVisible();
+    await expect(page.getByText("Earlier messages summarised to fit")).toHaveCount(1);
+  });
+
   test("Enter sends and Shift+Enter breaks the line", async ({ page }) => {
     await openChat(page);
     const box = page.getByRole("textbox", { name: "Your question" });

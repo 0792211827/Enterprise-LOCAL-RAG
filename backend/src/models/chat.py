@@ -90,3 +90,19 @@ class AttachmentImage(Base):
     conversation_id = Column(GUID(), nullable=False, index=True)
     media_type = Column(String, nullable=False)  # image/png, image/jpeg or image/webp
     data = Column(LargeBinary, nullable=False)
+
+
+class ConversationHistorySummary(Base):
+    """A Conversation summary: text the Application's model wrote to stand in for the Conversation's oldest turns.
+
+    ``covers`` is how many leading messages it replaces. As private as the messages it summarises: read only to
+    answer the owner's next question, never shown to anyone (an Admin sees counts only), never put in the Audit log
+    or Telemetry, and removed with the Conversation or by the retention purge.
+    """
+
+    __tablename__ = "chat_conversation_summaries"
+
+    conversation_id = Column(GUID(), ForeignKey("chat_conversations.id", ondelete="CASCADE"), primary_key=True)
+    text = Column(Text, nullable=False)
+    covers = Column(Integer, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)

@@ -8,7 +8,7 @@ as a metric label it would let a client flood the metrics store with unique seri
 from typing import Any, Dict, Mapping, Optional
 
 METRIC_LABELS = frozenset(
-    {"route", "method", "status", "outcome", "application", "knowledge_base", "model", "stage", "dependency"}
+    {"route", "method", "status", "outcome", "application", "knowledge_base", "model", "stage", "dependency", "category"}
 )
 SPAN_ATTRIBUTES = METRIC_LABELS | {"request_id"}
 

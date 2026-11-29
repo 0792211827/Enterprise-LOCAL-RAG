@@ -109,6 +109,26 @@ class ContextBudget:
     min_passages: int
     max_passages: int
     passage_tokens: int  # the expected size of one retrieved passage
+    history_mode: str = "window"
+    follow_up_rewrite: bool = False
+
+    @property
+    def summarises(self) -> bool:
+        return self.history_mode == "summary"
+
+    def applied(self) -> Dict[str, Any]:
+        """The settings this budget applied, for the Audit log: numbers and names only, never text."""
+        return {
+            "window": self.window,
+            "usable_fraction": self.usable_fraction,
+            "split": dict(self.shares),
+            "min_passages": self.min_passages,
+            "history_mode": self.history_mode,
+        }
+
+    def history_allowance(self) -> int:
+        """The tokens the history share holds of the whole budget, before any share flows to it."""
+        return self.tokens * self.shares.get("history", 0) // 100
 
     @property
     def tokens(self) -> int:
@@ -119,7 +139,7 @@ class ContextBudget:
 
         :raises ContextOverflow: when those two alone do not fit; they are never cut.
         """
-        fixed = estimate_tokens(system_prompt or _default_system_prompt()) + estimate_tokens(question)
+        fixed = system_prompt_tokens(system_prompt) + estimate_tokens(question)
         if fixed > self.tokens:
             raise ContextOverflow(TOO_LONG_MESSAGE)
         return self.tokens - fixed
@@ -143,6 +163,8 @@ def context_budget(application: Any, settings: Settings) -> ContextBudget:
         min_passages=values["min_passages"],
         max_passages=settings.context.max_passages,
         passage_tokens=math.ceil(settings.chunking.chunk_size * TOKENS_PER_WORD),
+        history_mode=values["history_mode"],
+        follow_up_rewrite=bool(values["follow_up_rewrite"]),
     )
 
 
@@ -201,6 +223,19 @@ def assemble(budget: ContextBudget, room: int, passages: Sequence[int], history:
 
 def passage_tokens(chunk: Dict[str, Any]) -> int:
     return estimate_tokens(f"{chunk.get('title') or ''} {chunk.get('section_title') or ''}\n{chunk.get('chunk_text') or ''}") + 8
+
+
+def system_prompt_tokens(system_prompt: Optional[str]) -> int:
+    """The size of the system prompt the model is given: the Application's own, else the platform's default."""
+    return estimate_tokens(system_prompt or _default_system_prompt())
+
+
+# How a Conversation summary is given to the model: as the oldest earlier turn, said in the assistant's voice.
+SUMMARY_LEAD = "Summary of our earlier conversation:"
+
+
+def summary_turn(summary: str) -> Dict[str, str]:
+    return {"role": "assistant", "content": f"{SUMMARY_LEAD}\n{summary}"}
 
 
 def message_tokens(message: Dict[str, str]) -> int:

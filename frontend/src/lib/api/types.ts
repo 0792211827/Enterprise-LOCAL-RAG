@@ -357,8 +357,9 @@ export type ChatStreamEvent =
   | { type: "delta"; content: string }
   | { type: "citations"; citations: ChatCitation[] }
   | { type: "error"; message: string }
-  /** `turns_trimmed`: earlier messages left out to fit the Context budget; absent when none were. */
-  | { type: "done"; message_id: string | null; turns_trimmed?: number };
+  /** `turns_trimmed`: earlier messages left out to fit the Context budget; absent when none were.
+   *  `summarised`: a Conversation summary stood in for the oldest earlier messages; absent when none did. */
+  | { type: "done"; message_id: string | null; turns_trimmed?: number; summarised?: boolean };
 
 export interface ConversationSummary {
   id: string;

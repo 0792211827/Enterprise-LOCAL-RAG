@@ -55,6 +55,7 @@ from src.schemas.api.chat import (
 )
 from src.schemas.indexing.elements import locator_label
 from src.services.applications import budget_for_question, is_agentic, is_offered_to, prepare_stream, scope_application
+from src.services.applications.answer import application_model
 from src.services.applications.context import ContextItem, ContextOverflow, context_window
 from src.services.audit import AuditContext, QueryAudit, audited_stream
 from src.services.audit.events import record_event
@@ -73,12 +74,15 @@ from src.services.chat import (
     index_partition,
     looks_like_image,
     question_with_attachments,
-    retrieval_query,
     sniff_image,
     sniff_kind,
 )
+from src.services.chat.follow_up import search_text
+from src.services.chat.summaries import summary_job, write_summary
 from src.services.ingestion.uploads import display_name, read_capped
 from src.services.providers.llm.registry import ProviderConfigurationError
+from src.services.telemetry import current_telemetry
+from starlette.background import BackgroundTask
 
 logger = logging.getLogger(__name__)
 
@@ -470,8 +474,14 @@ async def send_message(
     """Ask in a Conversation; the answer streams as server-sent events.
 
     Events are JSON ``data:`` lines: ``delta`` (``content``), then ``citations`` (``citations``) and ``done``
-    (``message_id``, the saved answer's id, or null if it was not saved). A failure mid-stream ends with an
-    ``error`` event. The question and the answer are saved together, once the answer is complete.
+    (``message_id``, the saved answer's id, or null if it was not saved; ``turns_trimmed`` when earlier messages were
+    left out to fit the Context budget, and ``summarised`` when a Conversation summary stood in for the oldest). A
+    failure mid-stream ends with an ``error`` event. The question and the answer are saved together, once the answer
+    is complete.
+
+    A follow-up is searched as a standalone question the Application's model rewrites (or, if that fails, with the
+    question before it). When earlier messages had to be left out, a Conversation summary of them is written after
+    the answer is sent, for the next question.
 
     Each user may send a limited number of messages a minute and have a limited number of answers being written at
     once; beyond that this is a 429 with a ``Retry-After`` header.
@@ -480,8 +490,6 @@ async def send_message(
     conversation = _owned_conversation(repo, conversation_id, principal)
     application = _offered_application(session, conversation.application_id, scope)
     earlier = repo.messages(conversation.id)
-    # Candidates, newest last: the Context budget decides how many of them reach the model.
-    history = history_for_prompt(earlier, settings.chat.history_messages)
     attachment_repo = AttachmentRepository(session)
     attached = attachment_repo.list(conversation.id)
     if attached and is_agentic(application):
@@ -493,26 +501,9 @@ async def send_message(
             status_code=422, detail="The attached documents are too long to include in full. Remove one to continue."
         )
     pending_attachments = [a.id for a in attached if a.message_id is None]
-    found_passages: List[Dict[str, Any]] = []
-    if searched:
-        try:
-            found_passages = await find_passages(
-                opensearch,
-                embeddings,
-                retrieval_query(payload.query, history) or payload.query,
-                principal.subject,
-                str(conversation.id),
-                settings.chat.attachment_passages,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Searching a Conversation's partition failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=503, detail=PASSAGE_SEARCH_FAILED)
     # Only while the operator keeps image upload on; images already stored are left out if it is switched off.
     images = attachment_repo.images(conversation.id) if settings.chat.images_enabled else []
     image_names = [filename for filename, _, _ in images]
-    attachment_items = [ContextItem(AttachmentText(a.filename, a.text), a.token_estimate) for a in in_full] + [
-        ContextItem(hit, estimate_tokens(hit.get("chunk_text") or "")) for hit in found_passages
-    ]
 
     def compose(question: str, kept: List[Any]) -> str:
         """The question with the Attachments that fit: documents in full, then passages found in larger ones."""
@@ -535,6 +526,16 @@ async def send_message(
             status_code=409,
             detail="This assistant's model endpoint does not accept images. Remove the images to continue.",
         )
+
+    # Earlier turns, newest last: those a Conversation summary stands in for are not candidates again, and the
+    # Context budget decides how many of the rest reach the model.
+    summary = repo.summary(conversation.id) if budget is not None and budget.summarises else None
+    if summary is not None and summary.covers > len(earlier):
+        summary = None
+    covered = summary.covers if summary is not None else 0
+    history = history_for_prompt(earlier[covered:], settings.chat.history_messages)
+    window = context_window(application, settings)
+    model = application_model(application)
 
     # Everything the generator needs is resolved to plain values: it runs after the request session closes.
     citations_enabled = application.citations_enabled
@@ -560,6 +561,39 @@ async def send_message(
                 headers={"Retry-After": str(limited.retry_after)},
             )
     try:
+        current_telemetry().observe_application(application)
+        # A follow-up is searched as a standalone question (the agentic graph rewrites its own).
+        search = await search_text(
+            provider,
+            model,
+            payload.query,
+            history,
+            rewrite=budget is not None and budget.follow_up_rewrite,
+            timeout=settings.context.rewrite_timeout_seconds,
+            context_window=window,
+        )
+        found_passages: List[Dict[str, Any]] = []
+        if searched:
+            try:
+                found_passages = await find_passages(
+                    opensearch,
+                    embeddings,
+                    search or payload.query,
+                    principal.subject,
+                    str(conversation.id),
+                    settings.chat.attachment_passages,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Searching a Conversation's partition failed: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail=PASSAGE_SEARCH_FAILED)
+    except BaseException:
+        if slot is not None:
+            slot.release()
+        raise
+    attachment_items = [ContextItem(AttachmentText(a.filename, a.text), a.token_estimate) for a in in_full] + [
+        ContextItem(hit, estimate_tokens(hit.get("chunk_text") or "")) for hit in found_passages
+    ]
+    try:
         prepared = await prepare_stream(
             application,
             payload.query,
@@ -570,12 +604,13 @@ async def send_message(
             reranker=reranker,
             history=history,
             # Retrieval sees the question only: attached text is for the model, not for searching the knowledge bases.
-            search_query=retrieval_query(payload.query, history) or payload.query,
+            search_query=search or payload.query,
             images=[image_data_url(media_type, data) for _, media_type, data in images] or None,
-            context_window=context_window(application, settings),
+            context_window=window,
             budget=budget,
             attachments=attachment_items,
             compose=compose,
+            summary=summary.text if summary is not None else None,
         )
     except BaseException as exc:
         if slot is not None:
@@ -586,9 +621,32 @@ async def send_message(
     audit.details = {**(prepared.details or {}), "conversation_id": str(conversation_id)}
     audit.note_rerank(prepared.rerank)
     kept_passages = [item for item in prepared.attachments if isinstance(item, dict)]
-    # Earlier messages the model was not given: beyond the operator's cap, or trimmed to fit the budget.
-    # Agentic Applications never take earlier answers, so nothing of theirs was trimmed.
-    turns_trimmed = 0 if budget is None else prepared.turns_trimmed + (len(earlier) - len(history) if history else 0)
+    # Earlier messages the model was given neither as themselves nor in the summary: beyond the operator's cap, or
+    # trimmed to fit the budget. Agentic Applications never take earlier answers, so nothing of theirs was trimmed.
+    turns_trimmed = 0
+    background = None
+    if budget is not None and history:
+        first_given = len(earlier) - (len(history) - prepared.turns_trimmed)
+        turns_trimmed = first_given - (covered if prepared.summarised else 0)
+        current_telemetry().record_turns_trimmed(turns_trimmed - prepared.turns_trimmed)  # the budget's are counted
+        if budget.summarises:
+            job = summary_job(
+                conversation.id,
+                owner,
+                earlier,
+                covered,
+                summary.text if summary is not None else None,
+                first_given,
+                llm=provider,
+                model=prepared.model,
+                context_window=window,
+                budget_tokens=budget.tokens,
+                history_tokens=budget.history_allowance(),
+                timeout=settings.context.summary_timeout_seconds,
+            )
+            if job is not None:
+                # After the last byte of the answer is sent: the summary never delays it.
+                background = BackgroundTask(write_summary, job, open_session)
 
     saved: Dict[str, Optional[str]] = {"message_id": None}
 
@@ -634,12 +692,15 @@ async def send_message(
         try:
             async for frame in audited_stream(events(), audit, error_frame=_error_frame):
                 yield frame
-            yield _frame({"type": "done", "message_id": saved["message_id"], **({"turns_trimmed": turns_trimmed} if turns_trimmed else {})})
+            note = {"turns_trimmed": turns_trimmed} if turns_trimmed else {}
+            if prepared.summarised:
+                note["summarised"] = True
+            yield _frame({"type": "done", "message_id": saved["message_id"], **note})
         finally:
             if slot is not None:
                 slot.release()
 
-    return StreamingResponse(body(), media_type="text/event-stream")
+    return StreamingResponse(body(), media_type="text/event-stream", background=background)
 
 
 @router.get("/documents/{document_id}", response_model=ChatDocument)

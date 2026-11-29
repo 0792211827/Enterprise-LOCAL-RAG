@@ -13,6 +13,11 @@ HISTOGRAM = "histogram"
 DURATION_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0)
 # Ingestion stages and Connector runs take minutes, not milliseconds.
 LONG_DURATION_BUCKETS = (0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
+# Prompt sizes, in tokens: from a tiny local model's window to the largest the operator may allow.
+TOKEN_BUCKETS = (0.0, 64.0, 256.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0)
+
+# What a Context budget is spent on, the values of the ``category`` label.
+CONTEXT_CATEGORIES = ("system_prompt", "question", "passages", "history", "attachments")
 
 
 # A model label comes from the request on the legacy routes, so how many distinct ones are kept is bounded.
@@ -68,6 +73,10 @@ INGESTION_STAGE_DURATION = "rag.ingestion.stage.duration"
 INGESTION_QUEUE_WAIT = "rag.ingestion.queue_wait"
 CONNECTOR_SYNC_DURATION = "rag.connector.sync.duration"
 CONNECTOR_DOCUMENTS = "rag.connector.documents"
+CONTEXT_TOKENS = "rag.context.tokens"
+CONTEXT_TURNS_TRIMMED = "rag.context.turns_trimmed"
+CONTEXT_SUMMARIES = "rag.context.summaries"
+CONTEXT_REWRITES = "rag.context.rewrites"
 
 CATALOGUE: Tuple[MetricSpec, ...] = (
     MetricSpec(HTTP_REQUESTS, COUNTER, "{request}", "API requests handled.", ("route", "method", "status", "application")),
@@ -185,5 +194,38 @@ CATALOGUE: Tuple[MetricSpec, ...] = (
         "Documents a Connector run changed in its Knowledge Base, by outcome (added, updated, removed or failed). "
         "Files left alone are not counted. Every outcome is reported by every run, as 0 when none.",
         ("knowledge_base", "outcome"),
+    ),
+    MetricSpec(
+        CONTEXT_TOKENS,
+        HISTOGRAM,
+        "{token}",
+        "Estimated tokens one answer's prompt spent on each category (system_prompt, question, passages, history, "
+        "attachments) of its Application's Context budget; 0 for a category it did not use.",
+        ("application", "category"),
+        TOKEN_BUCKETS,
+    ),
+    MetricSpec(
+        CONTEXT_TURNS_TRIMMED,
+        COUNTER,
+        "{message}",
+        "Earlier messages of a Conversation (or a /v1 transcript) left out of a prompt to fit the Context budget, and "
+        "not stood in for by a Conversation summary.",
+        ("application",),
+    ),
+    MetricSpec(
+        CONTEXT_SUMMARIES,
+        COUNTER,
+        "{summary}",
+        "Conversation summaries the Application's model was asked to write, by outcome (generated, or failed when the "
+        "call failed or timed out and the next turn trims instead).",
+        ("application", "outcome"),
+    ),
+    MetricSpec(
+        CONTEXT_REWRITES,
+        COUNTER,
+        "{question}",
+        "Follow-up questions rewritten as standalone search questions, by outcome (rewritten, or fallback when the "
+        "call failed or timed out and \"previous question + this question\" was searched instead).",
+        ("application", "outcome"),
     ),
 )

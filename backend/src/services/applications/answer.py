@@ -14,9 +14,21 @@ from src.models.application import RAGApplication
 from src.models.enums import RAGStrategy, RetrievalMode
 from src.services.access import RetrievalScope, ScopeDecision
 from src.services.agents.factory import make_agentic_rag_service
-from src.services.applications.context import ContextBudget, ContextItem, assemble, context_budget, message_tokens, passage_tokens
+from src.services.applications.context import (
+    ContextBudget,
+    ContextItem,
+    assemble,
+    context_budget,
+    message_tokens,
+    passage_tokens,
+    summary_turn,
+    system_prompt_tokens,
+)
+from src.services.chat.attachments import estimate_tokens
 from src.services.retrieval import retrieve
 from src.services.telemetry import current_telemetry
+
+DEFAULT_MODEL = "llama3.2:1b"  # when an Application has no model configuration
 
 NO_KNOWLEDGE_BASE_MESSAGE = (
     "This assistant has no knowledge bases attached yet, so there is nothing to "
@@ -145,10 +157,9 @@ async def retrieve_application(
     """``retrieve_for_application``, keeping whether reranking was applied or skipped."""
     current_telemetry().observe_application(application)
     retrieval_cfg = application.retrieval_configuration
-    model_cfg = application.model_configuration
     mode = retrieval_cfg.mode if retrieval_cfg else RetrievalMode.HYBRID.value
     top_k = _top_k(application, top_k_override)
-    model = model_cfg.llm_model if model_cfg else "llama3.2:1b"
+    model = application_model(application)
     min_score = (retrieval_cfg.score_threshold if retrieval_cfg else None) or 0.0
 
     # Scope retrieval to the application's own knowledge bases -- without this
@@ -191,10 +202,9 @@ async def answer_agentic(
     current_telemetry().observe_application(application)
     decision = scope_application(application, scope)
     retrieval_cfg = application.retrieval_configuration
-    model_cfg = application.model_configuration
     mode = retrieval_cfg.mode if retrieval_cfg else RetrievalMode.HYBRID.value
     top_k = _top_k(application, top_k_override)
-    model = model_cfg.llm_model if model_cfg else "llama3.2:1b"
+    model = application_model(application)
 
     # With nothing to ground on the graph could answer from the model's general
     # knowledge, which is not what a permission-scoped deployment promises.
@@ -283,7 +293,14 @@ async def answer_for_application(
     answer = generation.get("answer", "") if isinstance(generation, dict) else str(generation)
 
     return ApplicationAnswer(
-        answer=answer, chunks=chunks, hits=hits, mode=mode, scope_decision=decision, model=model, rerank=found.rerank
+        answer=answer,
+        chunks=chunks,
+        hits=hits,
+        mode=mode,
+        scope_decision=decision,
+        model=model,
+        details=_context_details(budget),
+        rerank=found.rerank,
     )
 
 
@@ -309,8 +326,10 @@ class PreparedStream:
     _history: Optional[List[Dict[str, str]]] = None
     _images: Optional[List[str]] = None
     _context_window: Optional[int] = None
-    # With a Context budget: how many earlier messages were left out to fit, and the Attachments that were kept.
+    # With a Context budget: how many earlier messages were left out to fit, whether the Conversation summary was
+    # given in place of the oldest ones, and the Attachments that were kept.
     turns_trimmed: int = 0
+    summarised: bool = False
     attachments: List[Any] = field(default_factory=list)
 
     async def deltas(self):
@@ -363,6 +382,7 @@ async def prepare_stream(
     budget: Optional[ContextBudget] = None,
     attachments: Sequence[ContextItem] = (),
     compose: Optional[Callable[[str, List[Any]], str]] = None,
+    summary: Optional[str] = None,
 ) -> PreparedStream:
     """Retrieve for the application and return the answer ready to stream.
 
@@ -376,6 +396,8 @@ async def prepare_stream(
     :param budget: assemble the prompt to this Context budget: ``query`` is then the question alone, ``history`` and
         ``attachments`` are candidates, and as many passages are retrieved as the budget holds. ``compose`` builds the
         model's question from the question and the values of the Attachments kept.
+    :param summary: with a budget, a Conversation summary standing in for the turns before ``history``; it is the
+        oldest history, so it is the first to go when history must be trimmed.
     :raises ContextOverflow: with a budget, when the system prompt and question alone do not fit.
     """
     current_telemetry().observe_application(application)
@@ -407,12 +429,14 @@ async def prepare_stream(
         history,
         attachments,
         compose,
+        summary,
     )
     return PreparedStream(
         hits=fitted.hits,
         chunks=fitted.chunks or [],
         model=fitted.found.model,
         rerank=fitted.found.rerank,
+        details=_context_details(budget),
         fixed_answer=blocked_message(application) if fitted.chunks is None else None,
         _llm=llm,
         _query=fitted.query,
@@ -421,6 +445,7 @@ async def prepare_stream(
         _images=images,
         _context_window=context_window,
         turns_trimmed=fitted.turns_trimmed,
+        summarised=fitted.summarised,
         attachments=fitted.attachments,
     )
 
@@ -436,6 +461,7 @@ class _Fitted:
     turns_trimmed: int
     attachments: List[Any]
     query: str  # what the model is asked: the question, composed with the Attachments kept
+    summarised: bool = False
 
 
 async def _fit(
@@ -452,6 +478,7 @@ async def _fit(
     history: Optional[List[Dict[str, str]]],
     attachments: Sequence[ContextItem] = (),
     compose: Optional[Callable[[str, List[Any]], str]] = None,
+    summary: Optional[str] = None,
 ) -> _Fitted:
     """Retrieve with ``searching`` and, given a budget, keep the passages, history and Attachments that fit.
 
@@ -463,19 +490,59 @@ async def _fit(
         found = await retrieve_application(application, searching, opensearch, embeddings, top_k_override, scope, reranker)
         return _Fitted(found, found.hits, found.chunks, history, 0, [], query)
     history = list(history or [])
+    # The summary replaces the oldest turns, so the turns after it are trimmed before it is: it is planned as the
+    # last history to drop, and sent first.
+    candidates = history + ([summary_turn(summary)] if summary else [])
     room = budget.room(system_prompt, query)
-    history_sizes = [message_tokens(m) for m in history]
+    history_sizes = [message_tokens(m) for m in candidates]
     attachment_sizes = [item.tokens for item in attachments]
     size = budget.passages_to_retrieve(room, _top_k(application, top_k_override), history_sizes, attachment_sizes)
     found = await retrieve_application(application, searching, opensearch, embeddings, size, scope, reranker)
     hits, chunks = found.hits, found.chunks
-    plan = assemble(budget, room, [passage_tokens(c) for c in chunks or []], history_sizes, attachment_sizes)
+    passage_sizes = [passage_tokens(c) for c in chunks or []]
+    plan = assemble(budget, room, passage_sizes, history_sizes, attachment_sizes)
+    if summary and plan.history_from >= len(candidates):
+        # A summary too large for the history share is dropped on its own; the newest turns still get their place.
+        candidates, history_sizes = history, history_sizes[:-1]
+        plan = assemble(budget, room, passage_sizes, history_sizes, attachment_sizes)
     if chunks is not None:
         hits, chunks = hits[: plan.passages], chunks[: plan.passages]
     kept = [attachments[i].value for i in plan.attachments]
-    return _Fitted(
-        found, hits, chunks, history[plan.history_from :], plan.history_from, kept, compose(query, kept) if compose else query
+    summarised = len(candidates) > len(history) and plan.history_from < len(candidates)
+    trimmed = min(plan.history_from, len(history))
+    sent = (candidates[-1:] if summarised else []) + history[plan.history_from :]
+    telemetry = current_telemetry()
+    telemetry.record_context_tokens(
+        {
+            "system_prompt": system_prompt_tokens(system_prompt),
+            "question": estimate_tokens(query),
+            "passages": sum(passage_tokens(c) for c in chunks or []),
+            "history": sum(history_sizes[plan.history_from :]),
+            "attachments": sum(attachment_sizes[i] for i in plan.attachments),
+        }
     )
+    if trimmed:
+        telemetry.record_turns_trimmed(trimmed)
+    return _Fitted(
+        found,
+        hits,
+        chunks,
+        sent,
+        trimmed,
+        kept,
+        compose(query, kept) if compose else query,
+        summarised,
+    )
+
+
+def _context_details(budget: Optional[ContextBudget]) -> Optional[Dict[str, Any]]:
+    """For the audit record: the Context budget settings an answer was assembled to (settings, never text)."""
+    return {"context": budget.applied()} if budget is not None else None
+
+
+def application_model(application: RAGApplication) -> str:
+    """The model that answers for ``application``, and writes its rewrites and summaries."""
+    return application.model_configuration.llm_model if application.model_configuration else DEFAULT_MODEL
 
 
 def _top_k(application: RAGApplication, override: Optional[int]) -> int:

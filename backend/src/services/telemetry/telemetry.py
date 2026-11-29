@@ -159,7 +159,8 @@ class RequestHandle:
         self._otel_token = otel_token
         self._scope_token = scope_token
 
-    def finish(self, route: Optional[str], status: int) -> None:
+    def finish(self, route: Optional[str], status: int, sent: Optional[float] = None) -> None:
+        """:param sent: ``time.perf_counter()`` when the last byte of the response went out; else now"""
         telemetry = self._telemetry
         try:
             if self._otel_token is not None:
@@ -180,7 +181,8 @@ class RequestHandle:
                 self._span.end()
         except Exception:  # noqa: BLE001
             telemetry.dropped("ending a request span")
-        telemetry.request_finished(labels, time.perf_counter() - self._scope.started, status, self._scope.failed)
+        ended = sent if sent is not None else time.perf_counter()
+        telemetry.request_finished(labels, ended - self._scope.started, status, self._scope.failed)
 
 
 class Telemetry:
@@ -239,6 +241,18 @@ class Telemetry:
 
     def record_first_token(self, model: Optional[str]) -> None:
         """The first token of a streamed answer was produced."""
+
+    def record_context_tokens(self, tokens: Mapping[str, int]) -> None:
+        """Estimated tokens one prompt spent on each Context budget category (counts only, never text)."""
+
+    def record_turns_trimmed(self, messages: int) -> None:
+        """Earlier messages left out of a prompt to fit its Context budget."""
+
+    def record_summary(self, generated: bool) -> None:
+        """A Conversation summary was written (``generated``) or its call failed."""
+
+    def record_rewrite(self, rewritten: bool) -> None:
+        """A follow-up was rewritten as a standalone question, or the rewrite fell back to the previous heuristic."""
 
     def record_ingestion_stage(self, knowledge_base_id: Any, stage: str, outcome: str, seconds: float) -> None:
         """One ingestion stage of one Document ended, ``succeeded``, ``failed`` or ``interrupted``."""
@@ -504,6 +518,29 @@ class OtelTelemetry(Telemetry):
                 time.perf_counter() - scope.started,
                 {"application": scope.application, "model": self._model_label(model)},
             )
+
+    def _application(self) -> str:
+        scope = _scope.get()
+        return scope.application if scope and scope.application else UNKNOWN
+
+    @_fail_open
+    def record_context_tokens(self, tokens: Mapping[str, int]) -> None:
+        application = self._application()
+        for category in m.CONTEXT_CATEGORIES:
+            self._observe(m.CONTEXT_TOKENS, max(int(tokens.get(category) or 0), 0), {"application": application, "category": category})
+
+    @_fail_open
+    def record_turns_trimmed(self, messages: int) -> None:
+        if messages > 0:
+            self._add(m.CONTEXT_TURNS_TRIMMED, {"application": self._application()}, messages)
+
+    @_fail_open
+    def record_summary(self, generated: bool) -> None:
+        self._add(m.CONTEXT_SUMMARIES, {"application": self._application(), "outcome": "generated" if generated else "failed"})
+
+    @_fail_open
+    def record_rewrite(self, rewritten: bool) -> None:
+        self._add(m.CONTEXT_REWRITES, {"application": self._application(), "outcome": "rewritten" if rewritten else "fallback"})
 
     @_fail_open
     def record_ingestion_stage(self, knowledge_base_id: Any, stage: str, outcome: str, seconds: float) -> None:

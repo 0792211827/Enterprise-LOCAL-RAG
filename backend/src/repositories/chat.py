@@ -16,6 +16,7 @@ from src.models.chat import (
     AttachmentPartition,
     Conversation,
     ConversationAttachment,
+    ConversationHistorySummary,
     ConversationMessage,
 )
 
@@ -128,6 +129,27 @@ class ConversationRepository:
                 if attempt == attempts - 1:
                     raise
 
+    # -- the Conversation summary (read only to answer the owner; never returned by any API) -------------------- #
+    def summary(self, conversation_id: UUID) -> Optional[ConversationHistorySummary]:
+        return self.session.get(ConversationHistorySummary, conversation_id)
+
+    def save_summary(self, conversation: Conversation, text: str, covers: int) -> bool:
+        """Store a summary of the first ``covers`` messages, unless one already covers as many (a later answer rolled
+        it further first). Returns whether it was stored."""
+        current = self.summary(conversation.id)
+        if current is not None and current.covers >= covers:
+            return False
+        if current is None:
+            self.session.add(ConversationHistorySummary(conversation_id=conversation.id, text=text, covers=covers))
+        else:
+            current.text, current.covers = text, covers
+        try:
+            self.session.commit()
+        except IntegrityError:  # another answer stored its summary first
+            self.session.rollback()
+            return False
+        return True
+
     # -- removal ---------------------------------------------------------------------------------------------- #
     def delete_many(self, conversation_ids: Sequence[UUID]) -> int:
         """Delete Conversations and everything attached to them, children first; returns how many Conversations went."""
@@ -138,6 +160,7 @@ class ConversationRepository:
         self.session.execute(delete(AttachmentImage).where(AttachmentImage.conversation_id.in_(ids)))
         self.session.execute(delete(ConversationAttachment).where(ConversationAttachment.conversation_id.in_(ids)))
         self.session.execute(delete(ConversationMessage).where(ConversationMessage.conversation_id.in_(ids)))
+        self.session.execute(delete(ConversationHistorySummary).where(ConversationHistorySummary.conversation_id.in_(ids)))
         result = self.session.execute(delete(Conversation).where(Conversation.id.in_(ids)))
         self.session.commit()
         return result.rowcount or 0

@@ -164,7 +164,11 @@ function Answer({
         </button>
       )}
       {turn.citations.length > 0 && <CitationList citations={turn.citations} onCite={onCite} />}
-      {turn.trimmed && <p className="mt-3 text-xs text-subtle">Earlier messages were trimmed to fit, so this answer may not recall all of them.</p>}
+      {turn.summarised ? (
+        <p className="mt-3 text-xs text-subtle">Earlier messages summarised to fit, so this answer may not recall every detail of them.</p>
+      ) : (
+        turn.trimmed && <p className="mt-3 text-xs text-subtle">Earlier messages were trimmed to fit, so this answer may not recall all of them.</p>
+      )}
       {settled && turn.text && (
         <div className="mt-4 flex flex-wrap items-start gap-x-2 gap-y-1 font-sans">
           <CopyButton quiet label="Copy answer" value={turn.text} />

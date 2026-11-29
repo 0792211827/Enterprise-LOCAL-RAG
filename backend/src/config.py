@@ -517,6 +517,10 @@ class ContextSettings(BaseConfigSettings):
     # standalone questions before searching. Defaults for Applications that set neither.
     default_history_mode: Literal["window", "summary"] = "summary"
     default_follow_up_rewrite: bool = True
+    # The extra model calls never hold up or fail an answer: a rewrite slower than this falls back to "previous
+    # question + this question"; a summary slower than this is abandoned and that Conversation trims instead.
+    rewrite_timeout_seconds: float = Field(default=5.0, gt=0)
+    summary_timeout_seconds: float = Field(default=60.0, gt=0)
 
     @model_validator(mode="after")
     def _shares_make_a_whole(self) -> "ContextSettings":

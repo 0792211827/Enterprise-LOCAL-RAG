@@ -225,7 +225,8 @@ def test_images_stay_available_to_follow_up_questions_until_removed(stack, world
     ask(stack, conversation, "first")
     ask(stack, conversation, "second")
 
-    assert [len(r["messages"][-1]["content"]) for r in model.requests] == [2, 2]
+    answers = [r for r in model.requests if r["stream"]]  # not the follow-up rewrite
+    assert [len(r["messages"][-1]["content"]) for r in answers] == [2, 2]
 
     assert stack.http.delete(f"{BASE}/{conversation}/attachments/{image['id']}").status_code == 204
     ask(stack, conversation, "third")

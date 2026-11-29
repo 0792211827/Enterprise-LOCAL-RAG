@@ -296,7 +296,7 @@ class TestRerank:
         reranked = ["echo", "charlie", "alpha", "bravo", "delta"]
         assert [s["document_title"] for s in response.json()["sources"]] == reranked
         assert [c["chunk_text"] for c in llm.generate_rag_answer.call_args.kwargs["chunks"]] == reranked
-        assert _queries(factory)[0].details == {"reranked": True}
+        assert _queries(factory)[0].details["reranked"] is True
 
     def test_completions_flag_a_degraded_rerank_and_still_answer(self, client, factory, llm, with_reranker):
         import httpx
@@ -309,7 +309,7 @@ class TestRerank:
         for stream in (False, True):
             response = client.post("/v1/chat/completions", json={**body, "stream": stream})
             assert response.status_code == 200
-        assert [e.details for e in _queries(factory)] == [{"rerank_skipped": True}] * 2
+        assert [e.details["rerank_skipped"] for e in _queries(factory)] == [True] * 2
         assert all(e.outcome == "ok" for e in _queries(factory))
 
 

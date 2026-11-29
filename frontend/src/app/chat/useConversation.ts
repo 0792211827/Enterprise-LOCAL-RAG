@@ -22,6 +22,8 @@ export interface Turn {
   stopped?: boolean;
   /** Earlier messages were left out of this answer's prompt to fit. */
   trimmed?: boolean;
+  /** A Conversation summary stood in for the oldest earlier messages. */
+  summarised?: boolean;
 }
 
 /**
@@ -143,7 +145,7 @@ export function useConversation({
             if (event.type === "delta") patchLast((t) => ({ ...t, text: t.text + event.content }));
             if (event.type === "citations") patchLast((t) => ({ ...t, citations: event.citations }));
             if (event.type === "error") patchLast((t) => ({ ...t, error: event.message }));
-            if (event.type === "done") patchLast((t) => ({ ...t, id: event.message_id ?? undefined, trimmed: !!event.turns_trimmed }));
+            if (event.type === "done") patchLast((t) => ({ ...t, id: event.message_id ?? undefined, trimmed: !!event.turns_trimmed, summarised: !!event.summarised }));
           },
           controller.signal,
         );

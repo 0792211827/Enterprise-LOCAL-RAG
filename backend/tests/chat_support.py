@@ -142,6 +142,19 @@ def stack(world):
         return {"answer": "25 days."}
 
     llm.generate_rag_answer = answer
+    # The model's other calls (follow-up rewrite, Conversation summary): recorded, answered by ``llm.reply(prompt)``.
+    # By default it returns nothing usable, which those callers treat as a failed call.
+    llm.generate_calls = []
+    llm.reply = lambda prompt: ""
+
+    async def generate(**kwargs):
+        llm.generate_calls.append(kwargs)
+        reply = llm.reply(kwargs["prompt"])
+        if hasattr(reply, "__await__"):
+            reply = await reply
+        return {"response": reply}
+
+    llm.generate = generate
     embeddings = AsyncMock()
     embeddings.embed_query = AsyncMock(return_value=[0.1])
     settings = {"value": Settings(auth=AuthSettings(mode="jwt"))}

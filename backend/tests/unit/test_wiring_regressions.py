@@ -331,6 +331,46 @@ class TestChatCollaborators:
         assert "Conversation so far" not in RAGPromptBuilder().create_rag_prompt("q", [])
 
 
+class TestModelSideCalls:
+    """The follow-up rewrite and the Conversation summary call ``generate`` on the real providers, not just a mock."""
+
+    async def test_the_openai_compatible_provider_returns_the_text_at_temperature_zero(self):
+        import json
+
+        import httpx
+        from src.services.chat.follow_up import ask_model
+        from src.services.providers.llm.openai_compatible_provider import OpenAICompatibleLLMProvider
+
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": " Standalone? "}}]})
+
+        provider = OpenAICompatibleLLMProvider("http://model/v1", "served", transport=httpx.MockTransport(handler))
+
+        assert await ask_model(provider, "served", "Rewrite this", 8192) == "Standalone?"
+        assert sent[0]["temperature"] == 0.0 and sent[0]["messages"] == [{"role": "user", "content": "Rewrite this"}]
+
+    async def test_ollama_is_given_temperature_and_window_as_options(self, monkeypatch):
+        import json
+
+        import httpx
+        from src.services.chat.follow_up import ask_model
+
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"response": "Standalone?", "prompt_eval_count": 1, "eval_count": 1})
+
+        real = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+        assert await ask_model(OllamaClient(Settings()), "llama3.2:1b", "Rewrite this", 8192) == "Standalone?"
+        assert sent[0]["options"] == {"temperature": 0.0, "num_ctx": 8192} and sent[0]["stream"] is False
+
+
 class TestTelemetryCollaborators:
     """Telemetry is built from settings like every other collaborator, and really speaks OTLP/HTTP to a collector."""
 

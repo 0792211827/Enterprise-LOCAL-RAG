@@ -588,9 +588,17 @@ with citations that open the source Document and passage.
   listed, resumed, renamed and deleted by their owner. Nobody else can read one,
   admins included: another user's Conversation is a `404`. Follow-up questions are
   given as many of the latest messages (up to `CHAT__HISTORY_MESSAGES`) as fit the
-  Application's Context budget, and retrieval also searches with the question they
-  follow (an agentic Application receives that combined question but not the earlier
-  answers). When earlier messages were left out, the answer says so.
+  Application's Context budget. Retrieval searches with the follow-up rewritten as a
+  standalone question by the Application's own model (falling back, if that call
+  fails or takes longer than `CONTEXT__REWRITE_TIMEOUT_SECONDS`, to the follow-up and
+  the question before it; an agentic Application receives that combined question but
+  not the earlier answers). When earlier messages no longer fit, a **Conversation
+  summary** of them is written by the same model after the answer is sent, stored
+  privately on the Conversation (`chat_conversation_summaries`), rolled forward as more
+  turns fall out, and given to the next answers in their place. Until it is ready, or
+  if it fails, those messages are trimmed instead. The answer notes when earlier
+  messages were summarised or trimmed. An Application whose history mode is `window`
+  never summarises, and one with the follow-up rewrite off never rewrites.
 - **Context budget.** Each chat answer is assembled to a share of the model's Context
   window (recorded on the Application's model configuration; `CONTEXT__DEFAULT_WINDOW`
   otherwise, and sent to Ollama as `num_ctx`). The system prompt and question are never
@@ -604,10 +612,14 @@ with citations that open the source Document and passage.
   they do not fit), a leading `system` message augments the Application's prompt, and
   a question too long on its own is a `400` (`context_length_exceeded`). It stays
   stateless.
+  Each answer's Audit event records the budget that applied (`details.context`:
+  window, usable fraction, split, minimum passages, history mode), never text, and
+  Telemetry counts tokens per prompt part, trimmed messages, summaries and rewrite
+  fallbacks per Application (`rag.context.*`, see `docs/telemetry-metrics.md`).
 - **Admins see counts, never text.** `GET /api/v1/chat-admin/conversation-counts`
   carries identifiers and counts only.
 - **Retention.** Conversations are purged `CHAT__RETENTION_DAYS` (default 90; 0 keeps
-  forever) after their last message, together with their messages. The
+  forever) after their last message, together with their messages and summary. The
   API runs the purge daily; `make chat-purge` runs it on demand. A purge that deletes
   something leaves a `chat.purge` audit event with counts only.
 - **Document Attachments.** An employee can attach PDF, DOCX, PPTX, XLSX, TXT, MD or CSV
