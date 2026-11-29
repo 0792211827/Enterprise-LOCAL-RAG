@@ -54,8 +54,8 @@ from src.schemas.api.chat import (
     ConversationSummary,
 )
 from src.schemas.indexing.elements import locator_label
-from src.services.applications import effective_system_prompt, is_agentic, is_offered_to, prepare_stream, scope_application
-from src.services.applications.context import ContextItem, ContextOverflow, context_budget, context_window
+from src.services.applications import budget_for_question, is_agentic, is_offered_to, prepare_stream, scope_application
+from src.services.applications.context import ContextItem, ContextOverflow, context_window
 from src.services.audit import AuditContext, QueryAudit, audited_stream
 from src.services.audit.events import record_event
 from src.services.chat import (
@@ -519,12 +519,10 @@ async def send_message(
         texts = [item for item in kept if isinstance(item, AttachmentText)]
         return question_with_attachments(question, texts, _excerpts([item for item in kept if isinstance(item, dict)]), image_names)
 
-    budget = None if is_agentic(application) else context_budget(application, settings)
-    if budget is not None:
-        try:
-            budget.room(effective_system_prompt(application), payload.query)
-        except ContextOverflow as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        budget = budget_for_question(application, settings, payload.query)
+    except ContextOverflow as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     try:
         provider = providers.for_application(application, default=llm)

@@ -171,6 +171,19 @@ export interface ApplicationContext {
   history_share: number;
   attachments_share: number;
   min_passages: number;
+  /** "window": the newest turns that fit; "summary": those, with older turns replaced by a Conversation summary. */
+  history_mode: "window" | "summary";
+  follow_up_rewrite: boolean;
+}
+
+/** What a new Application starts with, and the operator's limits. */
+export interface ContextDefaults {
+  context: ApplicationContext;
+  /** The window of a model configuration that records none. */
+  default_window: number;
+  max_window: number;
+  max_usable_fraction: number;
+  max_passages: number;
 }
 
 export interface Application {

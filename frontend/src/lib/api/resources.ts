@@ -8,6 +8,7 @@ import type {
   AuditFilters,
   AuditStatus,
   Application,
+  ContextDefaults,
   ApplicationAskResponse,
   ApplicationCreate,
   ChatApplication,
@@ -121,6 +122,7 @@ export const applicationsApi = {
   /** The API returns 100 unless asked for more. */
   listUpTo: (limit: number) => apiGet<Application[]>(`/api/v1/applications?limit=${limit}`),
   get: (id: string) => apiGet<Application>(`/api/v1/applications/${id}`),
+  contextDefaults: () => apiGet<ContextDefaults>("/api/v1/applications/context-defaults"),
   create: (payload: ApplicationCreate) =>
     apiSend<Application>("/api/v1/applications", "POST", payload),
   remove: (id: string) => apiSend<void>(`/api/v1/applications/${id}`, "DELETE"),

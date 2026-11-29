@@ -17,7 +17,16 @@ from src.services.ollama.prompts import RAGPromptBuilder
 
 # Where an Application keeps its Context settings, inside its JSON ``extra_metadata``.
 CONTEXT_KEY = "context"
-CONTEXT_FIELDS = ("usable_fraction", "passages_share", "history_share", "attachments_share", "min_passages")
+CONTEXT_FIELDS = (
+    "usable_fraction",
+    "passages_share",
+    "history_share",
+    "attachments_share",
+    "min_passages",
+    "history_mode",
+    "follow_up_rewrite",
+)
+HISTORY_MODES = ("window", "summary")
 CATEGORIES = ("passages", "history", "attachments")
 
 # Words per chunk to tokens: about four characters a token, a little over a token a word.
@@ -63,6 +72,8 @@ def application_context(stored: Dict[str, Any], settings: Settings) -> Dict[str,
         "history_share": defaults.default_history_share,
         "attachments_share": defaults.default_attachments_share,
         "min_passages": defaults.default_min_passages,
+        "history_mode": defaults.default_history_mode,
+        "follow_up_rewrite": defaults.default_follow_up_rewrite,
     }
     resolved.update({key: value for key, value in stored.items() if key in CONTEXT_FIELDS and value is not None})
     return resolved
@@ -83,6 +94,8 @@ def check_application_context(values: Dict[str, Any], settings: Settings) -> Non
         raise ContextSettingsError(
             f"The minimum passage count must be between 0 and {caps.max_passages} (CONTEXT__MAX_PASSAGES)."
         )
+    if values["history_mode"] not in HISTORY_MODES:
+        raise ContextSettingsError(f"The history mode must be one of: {', '.join(HISTORY_MODES)}.")
 
 
 @dataclass(frozen=True)

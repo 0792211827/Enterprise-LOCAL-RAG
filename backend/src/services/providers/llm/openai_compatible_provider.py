@@ -219,8 +219,9 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         use_structured_output: bool = False,
         system_prompt: Optional[str] = None,
         context_window: Optional[int] = None,  # not sent: these servers fix their context size at launch
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
-        messages = self.prompt_builder.create_rag_messages(query, chunks, system_prompt=system_prompt)
+        messages = self.prompt_builder.create_rag_messages(query, chunks, system_prompt=system_prompt, history=history)
         response = await self._complete(model, messages, temperature=0.7, top_p=0.9)
         return {
             "answer": response["response"],

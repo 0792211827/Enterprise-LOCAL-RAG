@@ -512,6 +512,11 @@ class ContextSettings(BaseConfigSettings):
     # Passages always kept, however tight the budget; and the most retrieved for one answer, however large it is.
     default_min_passages: int = Field(default=3, ge=0)
     max_passages: int = Field(default=50, ge=1)
+    # How a Conversation's earlier turns are kept: "window" (the newest that fit) or "summary" (the window, with the
+    # turns that no longer fit replaced by a Conversation summary). And whether follow-ups are rewritten as
+    # standalone questions before searching. Defaults for Applications that set neither.
+    default_history_mode: Literal["window", "summary"] = "summary"
+    default_follow_up_rewrite: bool = True
 
     @model_validator(mode="after")
     def _shares_make_a_whole(self) -> "ContextSettings":

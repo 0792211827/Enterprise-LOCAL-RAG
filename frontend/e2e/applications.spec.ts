@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { apiKey, application, kb, security } from "./support/admin-fixtures";
+import { apiKey, application, CONTEXT_DEFAULTS, contextDefaults, kb, security } from "./support/admin-fixtures";
 import { stubApi, type ApiStub } from "./support/api-stub";
 import { captureAll } from "./support/screenshots";
 
@@ -13,6 +13,7 @@ async function openAdmin(page: Page, path: string, setup?: (api: ApiStub) => voi
   api.respond("GET", "/api/v1/knowledge-bases", [kb(), kb({ id: "kb-fin", name: "Finance rules", slug: "finance-rules", document_count: 5, chunk_count: 210 })]);
   api.respond("GET", "/api/v1/providers", []);
   api.respond("GET", "/api/v1/system/security", security());
+  api.respond("GET", "/api/v1/applications/context-defaults", contextDefaults());
   setup?.(api);
   await page.goto(path);
   return api;
@@ -290,5 +291,121 @@ test.describe("API access", () => {
   test("says what failed when keys cannot be loaded", async ({ page }) => {
     await openAdmin(page, "/applications/app-policies?tab=api", (a) => a.respond("GET", "/api/v1/applications/:id/api-keys", { detail: "Keys unavailable" }, 500));
     await expect(page.getByRole("alert").filter({ hasText: "Keys unavailable" })).toBeVisible();
+  });
+});
+
+test.describe("the Context section", () => {
+  const preview = (page: Page) => page.getByTestId("context-preview");
+
+  test("starts a new Application from the operator's defaults, previews the budget and sends only what was changed", async ({ page }) => {
+    let posted: Record<string, unknown> = {};
+    const api = await openAdmin(page, "/applications/new");
+    api.respondWith("POST", "/api/v1/applications", (_url, req) => {
+      posted = req.body as Record<string, unknown>;
+      return application({ id: "app-new" });
+    }, 201);
+    api.respond("GET", "/api/v1/applications/app-new", application({ id: "app-new" }));
+
+    await expect(page.getByLabel("Usable share of the window (%)")).toHaveValue("60");
+    await expect(page.getByLabel("Passages (%)")).toHaveValue("50");
+    await expect(page.getByLabel("History (%)")).toHaveValue("30");
+    await expect(page.getByLabel("Attachments (%)")).toHaveValue("20");
+    await expect(page.getByLabel("Minimum passages")).toHaveValue("3");
+    await expect(page.getByLabel("History handling")).toHaveValue("summary");
+    await expect(page.getByRole("switch", { name: "Rewrite follow-up questions" })).toBeChecked();
+    await expect(preview(page)).toContainText("8K window → 4.8K usable → 2.4K passages / 1.4K history / 983 Attachments");
+
+    await page.getByLabel("Context window (tokens)").fill("262144");
+    await expect(preview(page)).toContainText("256K window → 154K usable → 77K passages / 46K history / 31K Attachments");
+
+    await page.getByLabel("Name", { exact: true }).fill("Chatty");
+    await page.getByLabel("Passages (%)").fill("20");
+    await page.getByLabel("History (%)").fill("60");
+    await expect(preview(page)).toContainText("154K usable → 31K passages / 92K history / 31K Attachments");
+    await page.getByLabel("History handling").selectOption("window");
+    await page.getByRole("button", { name: "Create Application" }).click();
+
+    await expect.poll(() => posted.context).toEqual({ passages_share: 20, history_share: 60, history_mode: "window" });
+  });
+
+  test("an Application that changes nothing sends no Context settings", async ({ page }) => {
+    let posted: Record<string, unknown> = {};
+    const api = await openAdmin(page, "/applications/new");
+    api.respondWith("POST", "/api/v1/applications", (_url, req) => {
+      posted = req.body as Record<string, unknown>;
+      return application({ id: "app-new" });
+    }, 201);
+    api.respond("GET", "/api/v1/applications/app-new", application({ id: "app-new" }));
+
+    await page.getByLabel("Name", { exact: true }).fill("Plain");
+    await page.getByRole("button", { name: "Create Application" }).click();
+    await expect.poll(() => posted.name).toBe("Plain");
+    expect(posted).not.toHaveProperty("context");
+  });
+
+  test("an existing Application shows its own settings, saves a change and shows it after a reload", async ({ page }) => {
+    let current = application({ context: { ...CONTEXT_DEFAULTS, usable_fraction: 0.5, min_passages: 5, follow_up_rewrite: false } });
+    current.model_configuration.context_window = 32768;
+    const patches: Record<string, unknown>[] = [];
+    await openAdmin(page, "/applications/app-policies", (a) => {
+      a.respondWith("GET", "/api/v1/applications/:id", () => current);
+      a.respondWith("PATCH", "/api/v1/applications/:id", (_url, req) => {
+        const body = req.body as Record<string, unknown>;
+        patches.push(body);
+        current = { ...current, context: { ...current.context, ...(body.context as object) } };
+        return current;
+      });
+    });
+
+    await expect(page.getByLabel("Usable share of the window (%)")).toHaveValue("50");
+    await expect(page.getByLabel("Minimum passages")).toHaveValue("5");
+    await expect(page.getByRole("switch", { name: "Rewrite follow-up questions" })).not.toBeChecked();
+    await expect(preview(page)).toContainText("32K window → 16K usable → 8K passages / 4.8K history / 3.2K Attachments");
+
+    await page.getByLabel("Context window (tokens)").fill("");
+    await expect(preview(page)).toContainText("8K window → 4K usable");
+    await page.getByLabel("Context window (tokens)").fill("32768");
+    await page.getByLabel("Minimum passages").fill("8");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect.poll(() => patches[0]?.context).toEqual({ min_passages: 8 });
+
+    await page.reload();
+    await expect(page.getByLabel("Minimum passages")).toHaveValue("8");
+    await expect(page.getByLabel("Usable share of the window (%)")).toHaveValue("50");
+  });
+
+  test("shows the API's message when a value is beyond an operator cap", async ({ page }) => {
+    const detail = "The usable fraction must be above 0 and at most 0.9 (CONTEXT__MAX_USABLE_FRACTION).";
+    await openAdmin(page, "/applications/app-policies", (a) => a.respond("PATCH", "/api/v1/applications/:id", { detail }, 422));
+
+    await page.getByLabel("Usable share of the window (%)").fill("95");
+    await page.getByRole("button", { name: "Save changes" }).click();
+
+    await expect(page.getByRole("alert").filter({ hasText: "CONTEXT__MAX_USABLE_FRACTION" })).toBeVisible();
+  });
+
+  test("refuses a split that makes no sense, inline, before anything is sent", async ({ page }) => {
+    const api = await openAdmin(page, "/applications/app-policies");
+    const save = page.getByRole("button", { name: "Save changes" });
+
+    await page.getByLabel("Passages (%)").fill("-10");
+    await expect(page.getByText("Passages, history and Attachments must each be 0–100 and add up to 100.")).toBeVisible();
+    await expect(save).toBeDisabled();
+
+    for (const share of ["Passages (%)", "History (%)", "Attachments (%)"]) await page.getByLabel(share).fill("0");
+    await expect(page.getByText(/add up to 100/)).toBeVisible();
+    await expect(save).toBeDisabled();
+
+    await page.getByLabel("Passages (%)").fill("100");
+    await expect(page.getByText(/add up to 100/)).toHaveCount(0);
+    await expect(save).toBeEnabled();
+
+    // An empty minimum would quietly save as zero, leaving answers nothing to ground on.
+    await page.getByLabel("Minimum passages").fill("");
+    await expect(page.getByText("Minimum passages must be a whole number, 0 or more.")).toBeVisible();
+    await expect(save).toBeDisabled();
+    await page.getByLabel("Minimum passages").fill("2");
+    await expect(save).toBeEnabled();
+    expect(api.calls.filter((c) => c.startsWith("PATCH"))).toEqual([]);
   });
 });

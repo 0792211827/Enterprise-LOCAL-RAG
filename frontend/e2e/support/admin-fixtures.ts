@@ -18,6 +18,25 @@ export const kb = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+export const CONTEXT_DEFAULTS = {
+  usable_fraction: 0.6,
+  passages_share: 50,
+  history_share: 30,
+  attachments_share: 20,
+  min_passages: 3,
+  history_mode: "summary",
+  follow_up_rewrite: true,
+};
+
+export const contextDefaults = (over: Record<string, unknown> = {}) => ({
+  context: { ...CONTEXT_DEFAULTS },
+  default_window: 8192,
+  max_window: 262144,
+  max_usable_fraction: 0.9,
+  max_passages: 50,
+  ...over,
+});
+
 export const application = (over: Record<string, unknown> = {}) => ({
   id: "app-policies",
   name: "HR policies",
@@ -42,6 +61,7 @@ export const application = (over: Record<string, unknown> = {}) => ({
     generation_params: { temperature: 0, max_tokens: 1024 },
     context_window: null as number | null,
   },
+  context: { ...CONTEXT_DEFAULTS },
   created_at: NOW,
   updated_at: NOW,
   ...over,

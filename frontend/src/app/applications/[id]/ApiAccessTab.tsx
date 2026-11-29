@@ -263,7 +263,7 @@ export function ApiAccessTab({ app }: { app: Application }) {
         />
         <CodeBlock code={snippets[sample]} action={<CopyButton value={snippets[sample]} label="Copy sample" quiet className="!text-code-fg hover:!bg-code-fg/15" />} />
         <p className="mt-2 text-xs text-muted">
-          Only the last <code>user</code> message is used; earlier messages are not carried into retrieval.
+          Send the whole transcript in <code>messages</code>: the last <code>user</code> message is the question, and earlier turns are kept as history, oldest dropped first when they do not fit the Context budget. Nothing is stored between requests.
         </p>
 
         <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-line pt-4">

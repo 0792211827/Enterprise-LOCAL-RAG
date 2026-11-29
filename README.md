@@ -596,7 +596,14 @@ with citations that open the source Document and passage.
   otherwise, and sent to Ollama as `num_ctx`). The system prompt and question are never
   cut; passages, earlier turns and Attachments share the rest, and more passages are
   retrieved when the budget allows. Defaults and caps are the `CONTEXT__*` settings in
-  `.env.example`; an Application's own are set through its `context` field.
+  `.env.example`; an Application's own are set in the "Context" section of its form
+  (with a live token preview) or through its `context` field. The playground and
+  `/v1/chat/completions` are assembled to the same budget. `/v1/chat/completions`
+  treats the caller's `messages` as the transcript: the last `user` message is the
+  question, earlier `user`/`assistant` turns are history (oldest dropped first when
+  they do not fit), a leading `system` message augments the Application's prompt, and
+  a question too long on its own is a `400` (`context_length_exceeded`). It stays
+  stateless.
 - **Admins see counts, never text.** `GET /api/v1/chat-admin/conversation-counts`
   carries identifiers and counts only.
 - **Retention.** Conversations are purged `CHAT__RETENTION_DAYS` (default 90; 0 keeps

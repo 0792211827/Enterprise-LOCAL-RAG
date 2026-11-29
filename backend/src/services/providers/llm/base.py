@@ -50,9 +50,11 @@ class LLMProvider(ABC):
         use_structured_output: bool = False,
         system_prompt: Optional[str] = None,
         context_window: Optional[int] = None,
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
-        """Generate a grounded RAG answer from retrieved chunks.
+        """Generate a grounded RAG answer from retrieved chunks, after any earlier turns.
 
+        :param history: earlier turns, as role/content pairs, oldest first.
         :param context_window: how many tokens the model reads; sent only to servers that take it per request.
         """
         raise NotImplementedError

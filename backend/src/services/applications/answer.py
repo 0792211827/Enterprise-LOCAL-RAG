@@ -9,11 +9,12 @@ copy-pasted snippet will do.
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from src.config import Settings
 from src.models.application import RAGApplication
 from src.models.enums import RAGStrategy, RetrievalMode
 from src.services.access import RetrievalScope, ScopeDecision
 from src.services.agents.factory import make_agentic_rag_service
-from src.services.applications.context import ContextBudget, ContextItem, assemble, message_tokens, passage_tokens
+from src.services.applications.context import ContextBudget, ContextItem, assemble, context_budget, message_tokens, passage_tokens
 from src.services.retrieval import retrieve
 from src.services.telemetry import current_telemetry
 
@@ -83,6 +84,21 @@ class ApplicationAnswer:
 
 def is_agentic(application: RAGApplication) -> bool:
     return getattr(application, "rag_strategy", None) == RAGStrategy.AGENTIC.value
+
+
+def budget_for_question(
+    application: RAGApplication, settings: Settings, question: str, system_override: Optional[str] = None
+) -> Optional[ContextBudget]:
+    """The Application's Context budget, or None for agentic ones (the graph takes the question alone).
+
+    Raises ContextOverflow when the system prompt and question alone leave no room, so a caller can refuse
+    before anything is retrieved or audited.
+    """
+    if is_agentic(application):
+        return None
+    budget = context_budget(application, settings)
+    budget.room(effective_system_prompt(application, system_override), question)
+    return budget
 
 
 def _chunk_from_hit(hit: Dict[str, Any]) -> Dict[str, Any]:
@@ -226,20 +242,29 @@ async def answer_for_application(
     user_id: str = "api_user",
     reranker: Any = None,
     context_window: Optional[int] = None,
+    budget: Optional[ContextBudget] = None,
+    history: Optional[List[Dict[str, str]]] = None,
 ) -> ApplicationAnswer:
     """Retrieve against the application's knowledge bases and generate an answer.
 
     An agentic Application runs the agentic graph instead of the single retrieve-and-generate pass.
 
     :param context_window: how many tokens the model reads, told to providers that take it per request.
+    :param budget: assemble the prompt to this Context budget, as ``prepare_stream`` does.
+    :param history: earlier turns given to the model as context (trimmed oldest first to fit a budget).
+    :raises ContextOverflow: with a budget, when the system prompt and question alone do not fit.
     """
     if is_agentic(application):
         return await answer_agentic(
             application, query, opensearch, embeddings, llm, top_k_override, scope=scope, user_id=user_id, reranker=reranker
         )
     decision = scope_application(application, scope)
-    found = await retrieve_application(application, query, opensearch, embeddings, top_k_override, scope, reranker)
-    chunks, hits, mode, model = found.chunks, found.hits, found.mode, found.model
+    system_prompt = effective_system_prompt(application, system_prompt_override)
+    fitted = await _fit(
+        application, query, query, system_prompt, opensearch, embeddings, top_k_override, scope, reranker, budget, history
+    )
+    found = fitted.found
+    chunks, hits, mode, model = fitted.chunks, fitted.hits, found.mode, found.model
     if chunks is None:
         return ApplicationAnswer(
             answer=blocked_message(application), chunks=[], hits=[], mode=mode, scope_decision=decision, model=model
@@ -250,8 +275,10 @@ async def answer_for_application(
             query=query,
             chunks=chunks,
             model=model,
-            system_prompt=effective_system_prompt(application, system_prompt_override),
+            system_prompt=system_prompt,
             **({"context_window": context_window} if context_window else {}),
+            # Only passed when there is some, so providers that predate history keep working.
+            **({"history": fitted.history} if fitted.history else {}),
         )
     answer = generation.get("answer", "") if isinstance(generation, dict) else str(generation)
 
@@ -366,37 +393,88 @@ async def prepare_stream(
             fixed_answer=result.answer,
         )
     system_prompt = effective_system_prompt(application, system_prompt_override)
-    if budget is None:
-        found = await retrieve_application(application, searching, opensearch, embeddings, top_k_override, scope, reranker)
-        hits, chunks, kept, trimmed, model_query = found.hits, found.chunks, [], 0, query
-    else:
-        history = list(history or [])
-        room = budget.room(system_prompt, query)
-        history_sizes = [message_tokens(m) for m in history]
-        attachment_sizes = [item.tokens for item in attachments]
-        size = budget.passages_to_retrieve(room, _top_k(application, top_k_override), history_sizes, attachment_sizes)
-        found = await retrieve_application(application, searching, opensearch, embeddings, size, scope, reranker)
-        hits, chunks = found.hits, found.chunks
-        plan = assemble(budget, room, [passage_tokens(c) for c in chunks or []], history_sizes, attachment_sizes)
-        if chunks is not None:
-            hits, chunks = hits[: plan.passages], chunks[: plan.passages]
-        history, trimmed = history[plan.history_from :], plan.history_from
-        kept = [attachments[i].value for i in plan.attachments]
-        model_query = compose(query, kept) if compose else query
+    fitted = await _fit(
+        application,
+        query,
+        searching,
+        system_prompt,
+        opensearch,
+        embeddings,
+        top_k_override,
+        scope,
+        reranker,
+        budget,
+        history,
+        attachments,
+        compose,
+    )
     return PreparedStream(
-        hits=hits,
-        chunks=chunks or [],
-        model=found.model,
-        rerank=found.rerank,
-        fixed_answer=blocked_message(application) if chunks is None else None,
+        hits=fitted.hits,
+        chunks=fitted.chunks or [],
+        model=fitted.found.model,
+        rerank=fitted.found.rerank,
+        fixed_answer=blocked_message(application) if fitted.chunks is None else None,
         _llm=llm,
-        _query=model_query,
+        _query=fitted.query,
         _system_prompt=system_prompt,
-        _history=history,
+        _history=fitted.history,
         _images=images,
         _context_window=context_window,
-        turns_trimmed=trimmed,
-        attachments=kept,
+        turns_trimmed=fitted.turns_trimmed,
+        attachments=fitted.attachments,
+    )
+
+
+@dataclass
+class _Fitted:
+    """What retrieval found and, within a Context budget, what of it and of the candidates fits."""
+
+    found: ApplicationRetrieval
+    hits: List[Dict[str, Any]]
+    chunks: Optional[List[Dict[str, Any]]]
+    history: Optional[List[Dict[str, str]]]
+    turns_trimmed: int
+    attachments: List[Any]
+    query: str  # what the model is asked: the question, composed with the Attachments kept
+
+
+async def _fit(
+    application: RAGApplication,
+    query: str,
+    searching: str,
+    system_prompt: Optional[str],
+    opensearch: Any,
+    embeddings: Any,
+    top_k_override: Optional[int],
+    scope: Optional[RetrievalScope],
+    reranker: Any,
+    budget: Optional[ContextBudget],
+    history: Optional[List[Dict[str, str]]],
+    attachments: Sequence[ContextItem] = (),
+    compose: Optional[Callable[[str, List[Any]], str]] = None,
+) -> _Fitted:
+    """Retrieve with ``searching`` and, given a budget, keep the passages, history and Attachments that fit.
+
+    Without a budget, the profile's top-k is retrieved and ``history`` passes through untouched.
+
+    :raises ContextOverflow: with a budget, when the system prompt and question alone do not fit.
+    """
+    if budget is None:
+        found = await retrieve_application(application, searching, opensearch, embeddings, top_k_override, scope, reranker)
+        return _Fitted(found, found.hits, found.chunks, history, 0, [], query)
+    history = list(history or [])
+    room = budget.room(system_prompt, query)
+    history_sizes = [message_tokens(m) for m in history]
+    attachment_sizes = [item.tokens for item in attachments]
+    size = budget.passages_to_retrieve(room, _top_k(application, top_k_override), history_sizes, attachment_sizes)
+    found = await retrieve_application(application, searching, opensearch, embeddings, size, scope, reranker)
+    hits, chunks = found.hits, found.chunks
+    plan = assemble(budget, room, [passage_tokens(c) for c in chunks or []], history_sizes, attachment_sizes)
+    if chunks is not None:
+        hits, chunks = hits[: plan.passages], chunks[: plan.passages]
+    kept = [attachments[i].value for i in plan.attachments]
+    return _Fitted(
+        found, hits, chunks, history[plan.history_from :], plan.history_from, kept, compose(query, kept) if compose else query
     )
 
 

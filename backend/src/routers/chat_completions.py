@@ -14,8 +14,14 @@ Two behaviours to be explicit about, both surfaced in the admin UI:
   required. By default (false) a valid key is recorded (``last_used_at``) but
   requests without one are still served -- anonymously with ``AUTH__MODE``
   disabled, or as the authenticated user otherwise. See ``src/auth/completions``.
-* **Conversation history is ignored.** Retrieval and generation are driven by the
-  last ``user`` message only; earlier turns are not carried into the prompt.
+* **The caller's ``messages`` are the conversation.** The last ``user`` message is
+  the question (and what is searched with); the ``user`` and ``assistant`` turns
+  before it are history, assembled to the Application's Context budget exactly as
+  the chat UI's are. A transcript too large for the budget loses its oldest turns
+  first; a question too long on its own is refused with a 400
+  (``context_length_exceeded``) and nothing is generated. A leading ``system``
+  message augments the Application's prompt and is never cut. The endpoint is
+  stateless: nothing is stored between requests, so it keeps no Conversation summary.
 """
 
 import json
@@ -48,8 +54,13 @@ from src.schemas.api.domain import (
     ChatMessage,
 )
 from src.services.access import resolve_scope
-from src.services.applications import answer_for_application, prepare_stream, scope_application
-from src.services.applications.context import context_window
+from src.services.applications import (
+    answer_for_application,
+    budget_for_question,
+    prepare_stream,
+    scope_application,
+)
+from src.services.applications.context import ContextOverflow, context_window
 from src.services.audit import AuditContext, QueryAudit, audited_query, audited_stream
 from src.services.providers.llm.registry import ProviderConfigurationError
 
@@ -113,15 +124,24 @@ async def create_chat_completion(
     # user when a host app forwarded one, so retrieval honours their grants.
     scope = resolve_scope(principal, session, settings)
 
-    user_messages = [m for m in payload.messages if m.role == "user"]
-    if not user_messages:
+    last_user = next((i for i in range(len(payload.messages) - 1, -1, -1) if payload.messages[i].role == "user"), None)
+    if last_user is None:
         return _openai_error(400, "At least one message with role 'user' is required.", code="missing_user_message")
-    query = user_messages[-1].content
+    query = payload.messages[last_user].content
+    # The turns before the question, oldest first; the Context budget decides how many reach the model.
+    history = [{"role": m.role, "content": m.content} for m in payload.messages[:last_user] if m.role in ("user", "assistant")]
 
     # A leading system message augments, rather than replaces, the application's
     # configured prompt. Passed through explicitly -- assigning to the ORM object
     # would risk a later commit persisting a caller-supplied prompt.
     system_override = next((m.content for m in payload.messages if m.role == "system"), None)
+
+    try:
+        budget = budget_for_question(application, settings, query, system_override)
+    except ContextOverflow as exc:
+        return _openai_error(400, str(exc), code="context_length_exceeded")
+    # The agentic graph takes the question alone, as in the chat UI.
+    prompt_history = history if budget else None
 
     # The principal here is the one authorize_completion established (end user
     # and/or application key), so the audit row names both.
@@ -156,7 +176,9 @@ async def create_chat_completion(
                 system_prompt_override=system_override,
                 scope=scope,
                 reranker=reranker,
+                history=prompt_history,
                 context_window=context_window(application, settings),
+                budget=budget,
             )
         except BaseException as exc:
             audit.record_after_abort(exc)
@@ -184,6 +206,8 @@ async def create_chat_completion(
             scope=scope,
             reranker=reranker,
             context_window=context_window(application, settings),
+            budget=budget,
+            history=prompt_history,
         )
         audit.answer, audit.hits, audit.model, audit.details = result.answer, result.hits, result.model, result.details
         audit.note_rerank(result.rerank)

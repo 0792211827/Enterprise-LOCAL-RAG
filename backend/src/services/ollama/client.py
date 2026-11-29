@@ -268,6 +268,7 @@ class OllamaClient(LLMProvider):
         use_structured_output: bool = False,
         system_prompt: Optional[str] = None,
         context_window: Optional[int] = None,
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Generate a RAG answer using retrieved chunks.
@@ -279,6 +280,7 @@ class OllamaClient(LLMProvider):
             use_structured_output: Whether to use Ollama's structured output feature
             system_prompt: Overrides the default system prompt when provided
             context_window: Tokens the model reads (Ollama's ``num_ctx``); Ollama's own default when omitted
+            history: Earlier turns, as role/content pairs (plain text mode only)
 
         Returns:
             Dictionary with answer, sources, confidence, and citations
@@ -299,7 +301,7 @@ class OllamaClient(LLMProvider):
                 )
             else:
                 # Fallback to plain text mode
-                prompt = self.prompt_builder.create_rag_prompt(query, chunks, system_prompt=system_prompt)
+                prompt = self.prompt_builder.create_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
 
                 # Generate without format restrictions
                 response = await self.generate(

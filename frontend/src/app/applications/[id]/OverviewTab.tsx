@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Callout, Icon, StatusBadge, Toggle, useToast } from "@/components/ui";
 import { applicationsApi, systemApi } from "@/lib/api/resources";
 import type { Application } from "@/lib/api/types";
+import { ContextFields, contextChanges, contextValue, contextInvalid, useContextDefaults, type ContextValue } from "../ContextFields";
 import { contextWindowValue, ModelFields, type ModelValue } from "../ModelFields";
 
 interface Check {
@@ -81,6 +82,11 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
     contextWindow: mc?.context_window ? String(mc.context_window) : "",
   });
 
+  const contextDefaults = useContextDefaults();
+  const savedContext = app.context ?? contextDefaults.data?.context;
+  const [edited, setEdited] = useState<ContextValue | null>(null);
+  const context = edited ?? (savedContext ? contextValue(savedContext) : null);
+
   const save = useMutation({
     mutationFn: () =>
       applicationsApi.update(app.id, {
@@ -94,6 +100,7 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
         llm_api_key_ref: model.llmApiKeyRef,
         llm_model: model.llmModel,
         context_window: contextWindowValue(model),
+        context: contextChanges(edited, savedContext),
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["app", app.id] });
@@ -140,6 +147,14 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
         <div className="max-w-xl">
           <ModelFields value={model} onChange={(p) => setModel((m) => ({ ...m, ...p }))} />
         </div>
+        {context && (
+          <section aria-labelledby="ov-context-heading" className="max-w-xl space-y-2 border-t border-line pt-4">
+            <h3 id="ov-context-heading" className="font-display text-base font-semibold">
+              Context
+            </h3>
+            <ContextFields value={context} onChange={(p) => setEdited({ ...context, ...p })} window={contextWindowValue(model)} defaults={contextDefaults.data} />
+          </section>
+        )}
         <Toggle checked={citations} onChange={setCitations} label="Return Citations" description="Answers point to the passages they came from." />
         <Toggle checked={streaming} onChange={setStreaming} label="Allow streaming" description="Answers appear word by word instead of all at once." />
         {save.isError && (
@@ -148,7 +163,7 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
           </p>
         )}
         <div>
-          <button type="submit" className="btn btn-primary" disabled={save.isPending || !name.trim() || !model.llmModel.trim()}>
+          <button type="submit" className="btn btn-primary" disabled={save.isPending || !name.trim() || !model.llmModel.trim() || contextInvalid(context)}>
             {save.isPending ? "Saving…" : "Save changes"}
           </button>
         </div>

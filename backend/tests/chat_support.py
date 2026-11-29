@@ -135,6 +135,13 @@ def stack(world):
             yield {"response": piece}
 
     llm.generate_rag_answer_stream = stream
+    llm.answer_calls = []
+
+    async def answer(**kwargs):
+        llm.answer_calls.append(kwargs)
+        return {"answer": "25 days."}
+
+    llm.generate_rag_answer = answer
     embeddings = AsyncMock()
     embeddings.embed_query = AsyncMock(return_value=[0.1])
     settings = {"value": Settings(auth=AuthSettings(mode="jwt"))}

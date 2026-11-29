@@ -312,6 +312,10 @@ class ApplicationContext(BaseModel):
     attachments_share: Optional[int] = None
     # Passages always kept, however tight the budget.
     min_passages: Optional[int] = None
+    # "window": the newest turns that fit; "summary": those, with older turns replaced by a Conversation summary.
+    history_mode: Optional[Literal["window", "summary"]] = None
+    # Rewrite a follow-up as a standalone question before searching.
+    follow_up_rewrite: Optional[bool] = None
 
 
 class ApplicationContextResponse(BaseModel):
@@ -322,6 +326,19 @@ class ApplicationContextResponse(BaseModel):
     history_share: int
     attachments_share: int
     min_passages: int
+    history_mode: str
+    follow_up_rewrite: bool
+
+
+class ContextDefaultsResponse(BaseModel):
+    """What a new Application starts with, and the operator's limits the Context section is checked against."""
+
+    context: ApplicationContextResponse
+    # The window of a model configuration that records none (CONTEXT__DEFAULT_WINDOW).
+    default_window: int
+    max_window: int
+    max_usable_fraction: float
+    max_passages: int
 
 
 class ApplicationCreate(RejectsServerControlled):

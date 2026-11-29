@@ -6,6 +6,7 @@ import { ErrorState, PageHeader, Toggle } from "@/components/ui";
 import { applicationsApi, knowledgeBasesApi } from "@/lib/api/resources";
 import type { ApplicationCreate } from "@/lib/api/types";
 import { slugify } from "@/lib/slug";
+import { ContextFields, contextChanges, contextValue, contextInvalid, useContextDefaults, type ContextValue } from "../ContextFields";
 import { KnowledgeBasePicker } from "../KnowledgeBasePicker";
 import { contextWindowValue, ModelFields, type ModelValue } from "../ModelFields";
 
@@ -18,6 +19,8 @@ interface Form extends ModelValue {
   maxTokens: number;
   citationsEnabled: boolean;
   streamingEnabled: boolean;
+  /** Null until edited: the operator's defaults apply. */
+  context: ContextValue | null;
 }
 
 const INITIAL: Form = {
@@ -35,6 +38,7 @@ const INITIAL: Form = {
   maxTokens: 1024,
   citationsEnabled: true,
   streamingEnabled: true,
+  context: null,
 };
 
 function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
@@ -55,12 +59,14 @@ export default function NewApplicationPage() {
 
   const apps = useQuery({ queryKey: ["apps"], queryFn: applicationsApi.list });
   const kbs = useQuery({ queryKey: ["kbs"], queryFn: knowledgeBasesApi.list });
+  const contextDefaults = useContextDefaults();
+  const context = form.context ?? (contextDefaults.data ? contextValue(contextDefaults.data.context) : null);
   const slug = slugify(form.name);
   const named = form.name.trim() !== "";
   const slugTaken = named && !!apps.data?.some((a) => a.slug === slug);
   const attached = (kbs.data ?? []).filter((kb) => form.kbIds.includes(kb.id));
   const documents = attached.reduce((sum, kb) => sum + kb.document_count, 0);
-  const canCreate = named && !slugTaken && form.llmModel.trim() !== "";
+  const canCreate = named && !slugTaken && form.llmModel.trim() !== "" && !contextInvalid(context);
 
   const create = useMutation({
     mutationFn: () => {
@@ -79,6 +85,7 @@ export default function NewApplicationPage() {
         max_tokens: form.maxTokens,
         citations_enabled: form.citationsEnabled,
         streaming_enabled: form.streamingEnabled,
+        context: contextChanges(form.context, contextDefaults.data?.context),
       };
       return applicationsApi.create(payload);
     },
@@ -164,6 +171,14 @@ export default function NewApplicationPage() {
             </div>
             <Toggle checked={form.citationsEnabled} onChange={(citationsEnabled) => patch({ citationsEnabled })} label="Return Citations" description="Answers point to the passages they came from." />
             <Toggle checked={form.streamingEnabled} onChange={(streamingEnabled) => patch({ streamingEnabled })} label="Allow streaming" description="Answers appear word by word instead of all at once." />
+          </Section>
+
+          <Section title="Context" hint="How much of the model's Context window each answer may use, and how it is shared.">
+            {context ? (
+              <ContextFields value={context} onChange={(p) => patch({ context: { ...context, ...p } })} window={contextWindowValue(form)} defaults={contextDefaults.data} />
+            ) : (
+              <p className="text-sm text-muted">{contextDefaults.isError ? "Could not load the Context defaults; your operator's will apply." : "Loading defaults…"}</p>
+            )}
           </Section>
 
           {create.isError && <ErrorState title="Could not create the Application" message={(create.error as Error).message} />}

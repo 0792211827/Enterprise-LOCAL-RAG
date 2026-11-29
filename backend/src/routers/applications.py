@@ -34,12 +34,14 @@ from src.schemas.api.domain import (
     ApplicationCreate,
     ApplicationResponse,
     ApplicationUpdate,
+    ContextDefaultsResponse,
     RetrievedSource,
 )
 from src.schemas.indexing.elements import locator_label
-from src.services.applications import answer_for_application, scope_application
+from src.services.applications import answer_for_application, budget_for_question, scope_application
 from src.services.applications.context import (
     CONTEXT_KEY,
+    ContextOverflow,
     ContextSettingsError,
     application_context,
     check_application_context,
@@ -171,6 +173,19 @@ def create_application(payload: ApplicationCreate, session: SessionDep, settings
     return _for_response(application, session, settings)
 
 
+@router.get("/context-defaults", response_model=ContextDefaultsResponse)
+def get_context_defaults(settings: SettingsDep):
+    """The Context settings a new Application starts with, and the operator's caps, for the form and its preview."""
+    caps = settings.context
+    return ContextDefaultsResponse(
+        context=application_context({}, settings),
+        default_window=caps.default_window,
+        max_window=caps.max_window,
+        max_usable_fraction=caps.max_usable_fraction,
+        max_passages=caps.max_passages,
+    )
+
+
 @router.get("/{application_id}", response_model=ApplicationResponse)
 def get_application(application_id: UUID, session: SessionDep, settings: SettingsDep):
     repo = ApplicationRepository(session)
@@ -244,6 +259,12 @@ async def ask_application(
     except ProviderConfigurationError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+    # Assembled to the Context budget like /v1/chat/completions, so the playground shows what an API caller gets.
+    try:
+        budget = budget_for_question(application, settings, payload.query)
+    except ContextOverflow as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
     with audited_query(
         audit_recorder,
         AuditContext.capture(request),
@@ -261,6 +282,7 @@ async def ask_application(
             scope=scope,
             reranker=reranker,
             context_window=context_window(application, settings),
+            budget=budget,
         )
         audit.answer, audit.hits, audit.model, audit.details = result.answer, result.hits, result.model, result.details
         audit.note_rerank(result.rerank)
