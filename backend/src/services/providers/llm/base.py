@@ -49,8 +49,12 @@ class LLMProvider(ABC):
         model: str,
         use_structured_output: bool = False,
         system_prompt: Optional[str] = None,
+        context_window: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Generate a grounded RAG answer from retrieved chunks."""
+        """Generate a grounded RAG answer from retrieved chunks.
+
+        :param context_window: how many tokens the model reads; sent only to servers that take it per request.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -62,10 +66,12 @@ class LLMProvider(ABC):
         system_prompt: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
         images: Optional[List[str]] = None,
+        context_window: Optional[int] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream a grounded RAG answer from retrieved chunks, after any earlier turns of a Conversation.
 
         :param images: data URLs of images to send with the question; only providers with ``supports_images`` take them.
+        :param context_window: how many tokens the model reads; sent only to servers that take it per request.
         """
         raise NotImplementedError
 

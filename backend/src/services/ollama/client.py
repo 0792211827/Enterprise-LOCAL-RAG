@@ -17,6 +17,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _options(context_window: Optional[int]) -> Dict[str, Any]:
+    """Ollama reads its context size per request, as ``options.num_ctx``; without one it uses its own default."""
+    return {"options": {"num_ctx": context_window}} if context_window else {}
+
+
 class OllamaClient(LLMProvider):
     """Client for interacting with a local Ollama LLM server.
 
@@ -262,6 +267,7 @@ class OllamaClient(LLMProvider):
         model: str = "llama3.2",
         use_structured_output: bool = False,
         system_prompt: Optional[str] = None,
+        context_window: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Generate a RAG answer using retrieved chunks.
@@ -272,6 +278,7 @@ class OllamaClient(LLMProvider):
             model: Model to use for generation
             use_structured_output: Whether to use Ollama's structured output feature
             system_prompt: Overrides the default system prompt when provided
+            context_window: Tokens the model reads (Ollama's ``num_ctx``); Ollama's own default when omitted
 
         Returns:
             Dictionary with answer, sources, confidence, and citations
@@ -288,6 +295,7 @@ class OllamaClient(LLMProvider):
                     temperature=0.7,
                     top_p=0.9,
                     format=prompt_data["format"],
+                    **_options(context_window),
                 )
             else:
                 # Fallback to plain text mode
@@ -299,6 +307,7 @@ class OllamaClient(LLMProvider):
                     prompt=prompt,
                     temperature=0.7,
                     top_p=0.9,
+                    **_options(context_window),
                 )
 
             if response and "response" in response:
@@ -332,6 +341,7 @@ class OllamaClient(LLMProvider):
         model: str = "llama3.2",
         system_prompt: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
+        context_window: Optional[int] = None,
     ):
         """
         Generate a streaming RAG answer using retrieved chunks.
@@ -341,6 +351,7 @@ class OllamaClient(LLMProvider):
             chunks: Retrieved document chunks with metadata
             model: Model to use for generation
             history: Earlier turns of a Conversation, as role/content pairs
+            context_window: Tokens the model reads (Ollama's ``num_ctx``); Ollama's own default when omitted
 
         Yields:
             Streaming response chunks with partial answers
@@ -355,6 +366,7 @@ class OllamaClient(LLMProvider):
                 prompt=prompt,
                 temperature=0.7,
                 top_p=0.9,
+                **_options(context_window),
             ):
                 yield chunk
 

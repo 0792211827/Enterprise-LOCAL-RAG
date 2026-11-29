@@ -42,6 +42,8 @@ export interface StreamedAnswer {
   error?: string;
   /** The answer is held back until this settles, so a test can act while it is still being awaited. */
   until?: Promise<unknown>;
+  /** Earlier messages left out to fit the Context budget, reported on the final event. */
+  turnsTrimmed?: number;
 }
 
 /** The API refuses the question outright instead of streaming. */
@@ -102,7 +104,7 @@ function sse(answer: StreamedAnswer): string {
   for (let i = 0; i < words.length; i += chunk) frames.push({ type: "delta", content: words.slice(i, i + chunk).join("") });
   if (answer.citations) frames.push({ type: "citations", citations: answer.citations });
   if (answer.error) frames.push({ type: "error", message: answer.error });
-  frames.push({ type: "done", message_id: answer.error ? null : "msg-1" });
+  frames.push({ type: "done", message_id: answer.error ? null : "msg-1", ...(answer.turnsTrimmed ? { turns_trimmed: answer.turnsTrimmed } : {}) });
   return frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("");
 }
 

@@ -28,7 +28,7 @@ from src.models.document import Document
 from src.models.provider import ModelConfiguration
 from src.models.retrieval import RetrievalConfiguration
 from src.repositories import GrantRepository
-from src.routers import chat, chat_admin
+from src.routers import applications, chat, chat_admin
 from src.services.audit import DatabaseAuditRecorder
 from src.services.chat import ChatLimiter
 
@@ -144,6 +144,7 @@ def stack(world):
     app = FastAPI()
     app.include_router(chat.router, dependencies=[Depends(require_role(Role.QUERIER))])
     app.include_router(chat_admin.router, dependencies=[Depends(require_role(Role.ADMIN))])
+    app.include_router(applications.router, dependencies=[Depends(require_role(Role.ADMIN))])
 
     def _session():
         session = world.factory()

@@ -587,9 +587,16 @@ with citations that open the source Document and passage.
   `chat_messages`), keyed by the IdP subject. They can be
   listed, resumed, renamed and deleted by their owner. Nobody else can read one,
   admins included: another user's Conversation is a `404`. Follow-up questions are
-  given the latest `CHAT__HISTORY_MESSAGES` messages as context, and retrieval also
-  searches with the question they follow (an agentic Application receives that combined
-  question but not the earlier answers).
+  given as many of the latest messages (up to `CHAT__HISTORY_MESSAGES`) as fit the
+  Application's Context budget, and retrieval also searches with the question they
+  follow (an agentic Application receives that combined question but not the earlier
+  answers). When earlier messages were left out, the answer says so.
+- **Context budget.** Each chat answer is assembled to a share of the model's Context
+  window (recorded on the Application's model configuration; `CONTEXT__DEFAULT_WINDOW`
+  otherwise, and sent to Ollama as `num_ctx`). The system prompt and question are never
+  cut; passages, earlier turns and Attachments share the rest, and more passages are
+  retrieved when the budget allows. Defaults and caps are the `CONTEXT__*` settings in
+  `.env.example`; an Application's own are set through its `context` field.
 - **Admins see counts, never text.** `GET /api/v1/chat-admin/conversation-counts`
   carries identifiers and counts only.
 - **Retention.** Conversations are purged `CHAT__RETENTION_DAYS` (default 90; 0 keeps

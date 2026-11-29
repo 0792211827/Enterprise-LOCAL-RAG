@@ -7,12 +7,13 @@ copy-pasted snippet will do.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from src.models.application import RAGApplication
 from src.models.enums import RAGStrategy, RetrievalMode
 from src.services.access import RetrievalScope, ScopeDecision
 from src.services.agents.factory import make_agentic_rag_service
+from src.services.applications.context import ContextBudget, ContextItem, assemble, message_tokens, passage_tokens
 from src.services.retrieval import retrieve
 from src.services.telemetry import current_telemetry
 
@@ -130,7 +131,7 @@ async def retrieve_application(
     retrieval_cfg = application.retrieval_configuration
     model_cfg = application.model_configuration
     mode = retrieval_cfg.mode if retrieval_cfg else RetrievalMode.HYBRID.value
-    top_k = top_k_override or (retrieval_cfg.top_k if retrieval_cfg else 8)
+    top_k = _top_k(application, top_k_override)
     model = model_cfg.llm_model if model_cfg else "llama3.2:1b"
     min_score = (retrieval_cfg.score_threshold if retrieval_cfg else None) or 0.0
 
@@ -176,7 +177,7 @@ async def answer_agentic(
     retrieval_cfg = application.retrieval_configuration
     model_cfg = application.model_configuration
     mode = retrieval_cfg.mode if retrieval_cfg else RetrievalMode.HYBRID.value
-    top_k = top_k_override or (retrieval_cfg.top_k if retrieval_cfg else 8)
+    top_k = _top_k(application, top_k_override)
     model = model_cfg.llm_model if model_cfg else "llama3.2:1b"
 
     # With nothing to ground on the graph could answer from the model's general
@@ -224,10 +225,13 @@ async def answer_for_application(
     scope: Optional[RetrievalScope] = None,
     user_id: str = "api_user",
     reranker: Any = None,
+    context_window: Optional[int] = None,
 ) -> ApplicationAnswer:
     """Retrieve against the application's knowledge bases and generate an answer.
 
     An agentic Application runs the agentic graph instead of the single retrieve-and-generate pass.
+
+    :param context_window: how many tokens the model reads, told to providers that take it per request.
     """
     if is_agentic(application):
         return await answer_agentic(
@@ -247,6 +251,7 @@ async def answer_for_application(
             chunks=chunks,
             model=model,
             system_prompt=effective_system_prompt(application, system_prompt_override),
+            **({"context_window": context_window} if context_window else {}),
         )
     answer = generation.get("answer", "") if isinstance(generation, dict) else str(generation)
 
@@ -276,6 +281,10 @@ class PreparedStream:
     _system_prompt: Optional[str] = None
     _history: Optional[List[Dict[str, str]]] = None
     _images: Optional[List[str]] = None
+    _context_window: Optional[int] = None
+    # With a Context budget: how many earlier messages were left out to fit, and the Attachments that were kept.
+    turns_trimmed: int = 0
+    attachments: List[Any] = field(default_factory=list)
 
     async def deltas(self):
         """Yield answer deltas, token by token (a fixed answer is one delta)."""
@@ -286,6 +295,8 @@ class PreparedStream:
         extra: Dict[str, Any] = {"history": self._history} if self._history else {}
         if self._images:
             extra["images"] = self._images
+        if self._context_window:
+            extra["context_window"] = self._context_window
         telemetry = current_telemetry()
         # Not made current: the span stays open across the yields, which the consumer drives from elsewhere.
         stage = telemetry.begin_stage("generate_answer")
@@ -321,6 +332,10 @@ async def prepare_stream(
     history: Optional[List[Dict[str, str]]] = None,
     search_query: Optional[str] = None,
     images: Optional[List[str]] = None,
+    context_window: Optional[int] = None,
+    budget: Optional[ContextBudget] = None,
+    attachments: Sequence[ContextItem] = (),
+    compose: Optional[Callable[[str, List[Any]], str]] = None,
 ) -> PreparedStream:
     """Retrieve for the application and return the answer ready to stream.
 
@@ -330,6 +345,11 @@ async def prepare_stream(
     :param history: earlier turns of a Conversation, given to the model as context.
     :param search_query: what to retrieve with when that differs from ``query`` (a follow-up).
     :param images: data URLs sent to the chat model with the question as image content parts.
+    :param context_window: how many tokens the model reads, told to providers that take it per request.
+    :param budget: assemble the prompt to this Context budget: ``query`` is then the question alone, ``history`` and
+        ``attachments`` are candidates, and as many passages are retrieved as the budget holds. ``compose`` builds the
+        model's question from the question and the values of the Attachments kept.
+    :raises ContextOverflow: with a budget, when the system prompt and question alone do not fit.
     """
     current_telemetry().observe_application(application)
     searching = search_query or query
@@ -345,19 +365,44 @@ async def prepare_stream(
             details=result.details,
             fixed_answer=result.answer,
         )
-    found = await retrieve_application(application, searching, opensearch, embeddings, top_k_override, scope, reranker)
+    system_prompt = effective_system_prompt(application, system_prompt_override)
+    if budget is None:
+        found = await retrieve_application(application, searching, opensearch, embeddings, top_k_override, scope, reranker)
+        hits, chunks, kept, trimmed, model_query = found.hits, found.chunks, [], 0, query
+    else:
+        history = list(history or [])
+        room = budget.room(system_prompt, query)
+        history_sizes = [message_tokens(m) for m in history]
+        attachment_sizes = [item.tokens for item in attachments]
+        size = budget.passages_to_retrieve(room, _top_k(application, top_k_override), history_sizes, attachment_sizes)
+        found = await retrieve_application(application, searching, opensearch, embeddings, size, scope, reranker)
+        hits, chunks = found.hits, found.chunks
+        plan = assemble(budget, room, [passage_tokens(c) for c in chunks or []], history_sizes, attachment_sizes)
+        if chunks is not None:
+            hits, chunks = hits[: plan.passages], chunks[: plan.passages]
+        history, trimmed = history[plan.history_from :], plan.history_from
+        kept = [attachments[i].value for i in plan.attachments]
+        model_query = compose(query, kept) if compose else query
     return PreparedStream(
-        hits=found.hits,
-        chunks=found.chunks or [],
+        hits=hits,
+        chunks=chunks or [],
         model=found.model,
         rerank=found.rerank,
-        fixed_answer=blocked_message(application) if found.chunks is None else None,
+        fixed_answer=blocked_message(application) if chunks is None else None,
         _llm=llm,
-        _query=query,
-        _system_prompt=effective_system_prompt(application, system_prompt_override),
+        _query=model_query,
+        _system_prompt=system_prompt,
         _history=history,
         _images=images,
+        _context_window=context_window,
+        turns_trimmed=trimmed,
+        attachments=kept,
     )
+
+
+def _top_k(application: RAGApplication, override: Optional[int]) -> int:
+    retrieval_cfg = application.retrieval_configuration
+    return override or (retrieval_cfg.top_k if retrieval_cfg else 8)
 
 
 async def stream_for_application(

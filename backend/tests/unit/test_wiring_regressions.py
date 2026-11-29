@@ -234,6 +234,20 @@ class TestProviderRegistryWiring:
         assert registry.for_application(SimpleNamespace(model_configuration=None), default=default) is default
 
 
+class TestContextWindowWiring:
+    """The answer path passes ``context_window`` to whichever provider an Application uses."""
+
+    @pytest.mark.parametrize("method", ["generate_rag_answer", "generate_rag_answer_stream"])
+    def test_every_provider_accepts_the_context_window(self, method):
+        import inspect
+
+        from src.services.providers.llm.base import LLMProvider
+        from src.services.providers.llm.openai_compatible_provider import OpenAICompatibleLLMProvider
+
+        for provider in (LLMProvider, OllamaClient, OpenAICompatibleLLMProvider):
+            assert "context_window" in inspect.signature(getattr(provider, method)).parameters, (provider, method)
+
+
 class TestSingleRetrievalSeam:
     """Every retrieval path searches through ``services.retrieval.retrieve``.
 

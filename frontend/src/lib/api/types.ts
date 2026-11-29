@@ -160,9 +160,21 @@ export interface ModelConfiguration {
   vlm_provider: string | null;
   vlm_model: string | null;
   generation_params: Record<string, unknown> | null;
+  /** How many tokens the model reads; null uses the operator's default. */
+  context_window?: number | null;
+}
+
+/** How an Application shares its model's Context window; unset fields take the operator's defaults. */
+export interface ApplicationContext {
+  usable_fraction: number;
+  passages_share: number;
+  history_share: number;
+  attachments_share: number;
+  min_passages: number;
 }
 
 export interface Application {
+  context?: ApplicationContext;
   id: string;
   name: string;
   slug: string;
@@ -180,6 +192,7 @@ export interface Application {
 }
 
 export interface ApplicationCreate {
+  context?: Partial<ApplicationContext>;
   name: string;
   description?: string;
   system_prompt?: string;
@@ -190,6 +203,8 @@ export interface ApplicationCreate {
   /** `env:NAME` reads the key from the server's environment at request time. */
   llm_api_key_ref?: string;
   llm_model?: string;
+  /** Tokens the model reads; null clears it on update. */
+  context_window?: number | null;
   embedding_provider?: string;
   embedding_model?: string;
   vlm_enabled?: boolean;
@@ -329,7 +344,8 @@ export type ChatStreamEvent =
   | { type: "delta"; content: string }
   | { type: "citations"; citations: ChatCitation[] }
   | { type: "error"; message: string }
-  | { type: "done"; message_id: string | null };
+  /** `turns_trimmed`: earlier messages left out to fit the Context budget; absent when none were. */
+  | { type: "done"; message_id: string | null; turns_trimmed?: number };
 
 export interface ConversationSummary {
   id: string;

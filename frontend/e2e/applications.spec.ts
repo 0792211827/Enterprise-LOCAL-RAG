@@ -96,6 +96,21 @@ test.describe("creating an Application", () => {
     expect(posted).not.toHaveProperty("top_k");
   });
 
+  test("records the model's Context window when one is given", async ({ page }) => {
+    let posted: Record<string, unknown> = {};
+    const api = await openAdmin(page, "/applications/new");
+    api.respondWith("POST", "/api/v1/applications", (_url, req) => {
+      posted = req.body as Record<string, unknown>;
+      return application({ id: "app-new" });
+    }, 201);
+    api.respond("GET", "/api/v1/applications/app-new", application({ id: "app-new" }));
+
+    await page.getByLabel("Name", { exact: true }).fill("Big model");
+    await page.getByLabel("Context window (tokens)").fill("131072");
+    await page.getByRole("button", { name: "Create Application" }).click();
+    await expect.poll(() => posted.context_window).toBe(131072);
+  });
+
   test("refuses a name that is already taken", async ({ page }) => {
     await openAdmin(page, "/applications/new");
     await page.getByLabel("Name", { exact: true }).fill("HR policies");
@@ -136,6 +151,39 @@ test.describe("an Application's detail page", () => {
     await page.getByRole("button", { name: "Save Knowledge Bases" }).click();
     await expect.poll(() => patches.length).toBe(2);
     expect(patches[1]).toEqual({ knowledge_base_ids: ["kb-hr", "kb-fin"] });
+  });
+
+  test("saves a changed Context window and clears it when blank", async ({ page }) => {
+    const patches: Record<string, unknown>[] = [];
+    const recorded = application();
+    recorded.model_configuration.context_window = 32768;
+    await openAdmin(page, "/applications/app-policies", (a) => {
+      a.respond("GET", "/api/v1/applications/:id", recorded);
+      a.respondWith("PATCH", "/api/v1/applications/:id", (_url, req) => {
+        patches.push(req.body as Record<string, unknown>);
+        return recorded;
+      });
+    });
+    const field = page.getByLabel("Context window (tokens)");
+    await expect(field).toHaveValue("32768");
+    await expect(page.getByText(/Ollama is told it with each request/)).toBeVisible();
+
+    await field.fill("65536");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect.poll(() => patches[0]?.context_window).toBe(65536);
+
+    await field.fill("");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect.poll(() => patches.length).toBe(2);
+    expect(patches[1].context_window).toBeNull();
+  });
+
+  test("shows why a Context window was refused", async ({ page }) => {
+    const detail = "The Context window must be between 1 and 262144 tokens (CONTEXT__MAX_WINDOW).";
+    await openAdmin(page, "/applications/app-policies", (a) => a.respond("PATCH", "/api/v1/applications/:id", { detail }, 422));
+    await page.getByLabel("Context window (tokens)").fill("999999");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "CONTEXT__MAX_WINDOW" })).toBeVisible();
   });
 
   test("the Test tab answers a question and shows Citations and retrieval detail", async ({ page }) => {

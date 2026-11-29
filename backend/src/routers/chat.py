@@ -54,7 +54,8 @@ from src.schemas.api.chat import (
     ConversationSummary,
 )
 from src.schemas.indexing.elements import locator_label
-from src.services.applications import is_agentic, is_offered_to, prepare_stream, scope_application
+from src.services.applications import effective_system_prompt, is_agentic, is_offered_to, prepare_stream, scope_application
+from src.services.applications.context import ContextItem, ContextOverflow, context_budget, context_window
 from src.services.audit import AuditContext, QueryAudit, audited_stream
 from src.services.audit.events import record_event
 from src.services.chat import (
@@ -478,7 +479,9 @@ async def send_message(
     repo = ConversationRepository(session)
     conversation = _owned_conversation(repo, conversation_id, principal)
     application = _offered_application(session, conversation.application_id, scope)
-    history = history_for_prompt(repo.messages(conversation.id), settings.chat.history_messages)
+    earlier = repo.messages(conversation.id)
+    # Candidates, newest last: the Context budget decides how many of them reach the model.
+    history = history_for_prompt(earlier, settings.chat.history_messages)
     attachment_repo = AttachmentRepository(session)
     attached = attachment_repo.list(conversation.id)
     if attached and is_agentic(application):
@@ -506,12 +509,22 @@ async def send_message(
             raise HTTPException(status_code=503, detail=PASSAGE_SEARCH_FAILED)
     # Only while the operator keeps image upload on; images already stored are left out if it is switched off.
     images = attachment_repo.images(conversation.id) if settings.chat.images_enabled else []
-    model_query = question_with_attachments(
-        payload.query,
-        [AttachmentText(a.filename, a.text) for a in in_full],
-        _excerpts(found_passages),
-        [filename for filename, _, _ in images],
-    )
+    image_names = [filename for filename, _, _ in images]
+    attachment_items = [ContextItem(AttachmentText(a.filename, a.text), a.token_estimate) for a in in_full] + [
+        ContextItem(hit, estimate_tokens(hit.get("chunk_text") or "")) for hit in found_passages
+    ]
+
+    def compose(question: str, kept: List[Any]) -> str:
+        """The question with the Attachments that fit: documents in full, then passages found in larger ones."""
+        texts = [item for item in kept if isinstance(item, AttachmentText)]
+        return question_with_attachments(question, texts, _excerpts([item for item in kept if isinstance(item, dict)]), image_names)
+
+    budget = None if is_agentic(application) else context_budget(application, settings)
+    if budget is not None:
+        try:
+            budget.room(effective_system_prompt(application), payload.query)
+        except ContextOverflow as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     try:
         provider = providers.for_application(application, default=llm)
@@ -551,7 +564,7 @@ async def send_message(
     try:
         prepared = await prepare_stream(
             application,
-            model_query,
+            payload.query,
             opensearch,
             embeddings,
             provider,
@@ -561,6 +574,10 @@ async def send_message(
             # Retrieval sees the question only: attached text is for the model, not for searching the knowledge bases.
             search_query=retrieval_query(payload.query, history) or payload.query,
             images=[image_data_url(media_type, data) for _, media_type, data in images] or None,
+            context_window=context_window(application, settings),
+            budget=budget,
+            attachments=attachment_items,
+            compose=compose,
         )
     except BaseException as exc:
         if slot is not None:
@@ -570,6 +587,10 @@ async def send_message(
     audit.hits, audit.model = prepared.hits, prepared.model
     audit.details = {**(prepared.details or {}), "conversation_id": str(conversation_id)}
     audit.note_rerank(prepared.rerank)
+    kept_passages = [item for item in prepared.attachments if isinstance(item, dict)]
+    # Earlier messages the model was not given: beyond the operator's cap, or trimmed to fit the budget.
+    # Agentic Applications never take earlier answers, so nothing of theirs was trimmed.
+    turns_trimmed = 0 if budget is None else prepared.turns_trimmed + (len(earlier) - len(history) if history else 0)
 
     saved: Dict[str, Optional[str]] = {"message_id": None}
 
@@ -598,7 +619,7 @@ async def send_message(
                 answer.append(delta)
                 yield _frame({"type": "delta", "content": delta})
             citations = (
-                _citations(prepared.hits) + _attachment_citations(found_passages, len(prepared.hits)) if citations_enabled else []
+                _citations(prepared.hits) + _attachment_citations(kept_passages, len(prepared.hits)) if citations_enabled else []
             )
             yield _frame({"type": "citations", "citations": citations})
             save_exchange("".join(answer), citations)
@@ -615,7 +636,7 @@ async def send_message(
         try:
             async for frame in audited_stream(events(), audit, error_frame=_error_frame):
                 yield frame
-            yield _frame({"type": "done", "message_id": saved["message_id"]})
+            yield _frame({"type": "done", "message_id": saved["message_id"], **({"turns_trimmed": turns_trimmed} if turns_trimmed else {})})
         finally:
             if slot is not None:
                 slot.release()

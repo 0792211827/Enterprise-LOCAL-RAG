@@ -248,3 +248,19 @@ class TestPromptsAndConfiguration:
         assert LLMSettings().max_tokens == 1024
         settings = Settings(llm=LLMSettings(provider="vllm", endpoint="http://x/v1", model="m", max_tokens=300))
         assert make_llm_provider(settings).max_tokens == 300
+
+
+class TestContextWindow:
+    """OpenAI-compatible servers fix their context size at launch; there is no per-request field to send."""
+
+    async def test_the_context_window_is_accepted_but_never_sent(self):
+        provider, seen = _provider(lambda r: _chat("ok"))
+        await provider.generate_rag_answer("q", CHUNKS, model="m", context_window=65536)
+        stream, _ = _provider(lambda r: httpx.Response(200, content=_sse(_delta("ok"), "data: [DONE]")))
+        await _collect(stream.generate_rag_answer_stream("q", CHUNKS, model="m", context_window=65536))
+        seen += _
+
+        for request in seen:
+            body = json.loads(request.content)
+            assert "max_tokens" in body
+            assert not {"options", "num_ctx", "context_window", "context_length"} & set(body), body

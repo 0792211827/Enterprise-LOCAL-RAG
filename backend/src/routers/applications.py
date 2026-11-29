@@ -18,7 +18,7 @@ from src.dependencies import (
 )
 from src.models import AuditAction
 from src.models.application import RAGApplication
-from src.models.provider import LLM_API_KEY_REF, ModelConfiguration
+from src.models.provider import CONTEXT_WINDOW, LLM_API_KEY_REF, ModelConfiguration
 from src.models.retrieval import RetrievalConfiguration
 from src.repositories import (
     ApiKeyRepository,
@@ -38,6 +38,15 @@ from src.schemas.api.domain import (
 )
 from src.schemas.indexing.elements import locator_label
 from src.services.applications import answer_for_application, scope_application
+from src.services.applications.context import (
+    CONTEXT_KEY,
+    ContextSettingsError,
+    application_context,
+    check_application_context,
+    check_context_window,
+    context_window,
+    stored_context,
+)
 from src.services.audit import AuditContext, audited_query
 from src.services.providers.llm.registry import ProviderConfigurationError, check_endpoint_allowed
 from src.services.slug import slugify
@@ -45,7 +54,7 @@ from src.services.slug import slugify
 router = APIRouter(prefix="/api/v1/applications", tags=["applications"])
 
 # Updatable fields that live on the application's ModelConfiguration.
-MODEL_CONFIGURATION_FIELDS = ("llm_provider", "llm_endpoint", "llm_api_key_ref", "llm_model")
+MODEL_CONFIGURATION_FIELDS = ("llm_provider", "llm_endpoint", "llm_api_key_ref", "llm_model", "context_window")
 
 
 def _require_allowed_endpoint(endpoint: Optional[str], settings) -> None:
@@ -58,8 +67,30 @@ def _require_allowed_endpoint(endpoint: Optional[str], settings) -> None:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-def _with_fresh_kb_counts(application, session):
-    """Refresh the nested knowledge-base counters before serialisation.
+def _context_to_store(payload, settings, application=None) -> Optional[dict]:
+    """The Context settings to save (the Application's own, merged with any sent), or None when none were sent.
+
+    :raises HTTPException: 422 naming the operator's limit, for a window or setting outside it.
+    """
+    try:
+        check_context_window(payload.context_window, settings)
+        if payload.context is None:
+            return None
+        stored = {**stored_context(application), **payload.context.model_dump(exclude_none=True)}
+        check_application_context(application_context(stored, settings), settings)
+        return stored
+    except ContextSettingsError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _with_context(application, stored: Optional[dict]) -> None:
+    if stored is not None:
+        # A fresh dict: the JSON column only notices reassignment.
+        application.extra_metadata = {**(application.extra_metadata or {}), CONTEXT_KEY: stored}
+
+
+def _for_response(application, session, settings):
+    """Refresh the nested knowledge-base counters and resolve the Context settings before serialisation.
 
     The admin UI's readiness strip keys "Knowledge indexed" off these, so
     serving the raw (never-decremented) columns reports an assistant as ready
@@ -67,18 +98,20 @@ def _with_fresh_kb_counts(application, session):
     """
     for kb in application.knowledge_bases:
         refresh_counts(kb, session)
+    application.context = application_context(stored_context(application), settings)
     return application
 
 
 @router.get("", response_model=List[ApplicationResponse])
-def list_applications(session: SessionDep, limit: int = 100, offset: int = 0):
+def list_applications(session: SessionDep, settings: SettingsDep, limit: int = 100, offset: int = 0):
     repo = ApplicationRepository(session)
-    return [_with_fresh_kb_counts(a, session) for a in repo.get_all(limit=limit, offset=offset)]
+    return [_for_response(a, session, settings) for a in repo.get_all(limit=limit, offset=offset)]
 
 
 @router.post("", response_model=ApplicationResponse, status_code=status.HTTP_201_CREATED)
 def create_application(payload: ApplicationCreate, session: SessionDep, settings: SettingsDep):
     _require_allowed_endpoint(payload.llm_endpoint, settings)
+    context = _context_to_store(payload, settings)
     repo = ApplicationRepository(session)
     slug = slugify(payload.name)
     if repo.get_by_slug(slug):
@@ -100,6 +133,7 @@ def create_application(payload: ApplicationCreate, session: SessionDep, settings
                 "temperature": payload.temperature,
                 "max_tokens": payload.max_tokens,
                 **({LLM_API_KEY_REF: payload.llm_api_key_ref} if payload.llm_api_key_ref else {}),
+                **({CONTEXT_WINDOW: payload.context_window} if payload.context_window else {}),
             },
         )
     )
@@ -125,6 +159,7 @@ def create_application(payload: ApplicationCreate, session: SessionDep, settings
         streaming_enabled=payload.streaming_enabled,
         citations_enabled=payload.citations_enabled,
     )
+    _with_context(application, context)
     application = repo.create(application)
     if payload.knowledge_base_ids:
         repo.set_knowledge_bases(application, payload.knowledge_base_ids)
@@ -133,16 +168,16 @@ def create_application(payload: ApplicationCreate, session: SessionDep, settings
     # usable endpoint. The plaintext is attached transiently and returned once.
     _, raw_key = ApiKeyRepository(session).create(application.id, name="Default key")
     application.api_key = raw_key
-    return _with_fresh_kb_counts(application, session)
+    return _for_response(application, session, settings)
 
 
 @router.get("/{application_id}", response_model=ApplicationResponse)
-def get_application(application_id: UUID, session: SessionDep):
+def get_application(application_id: UUID, session: SessionDep, settings: SettingsDep):
     repo = ApplicationRepository(session)
     application = repo.get_by_id(application_id)
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
-    return _with_fresh_kb_counts(application, session)
+    return _for_response(application, session, settings)
 
 
 @router.patch("/{application_id}", response_model=ApplicationResponse)
@@ -152,8 +187,10 @@ def update_application(application_id: UUID, payload: ApplicationUpdate, session
     application = repo.get_by_id(application_id)
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
+    _with_context(application, _context_to_store(payload, settings, application))
 
     data = payload.model_dump(exclude_unset=True)
+    data.pop("context", None)
     kb_ids = data.pop("knowledge_base_ids", None)
     if "rag_strategy" in data and data["rag_strategy"] is not None:
         data["rag_strategy"] = data["rag_strategy"].value
@@ -163,7 +200,7 @@ def update_application(application_id: UUID, payload: ApplicationUpdate, session
         ProviderRepository(session).update_configuration(application.model_configuration, model_fields)
     if kb_ids is not None:
         repo.set_knowledge_bases(application, kb_ids)
-    return _with_fresh_kb_counts(application, session)
+    return _for_response(application, session, settings)
 
 
 @router.delete("/{application_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -189,6 +226,7 @@ async def ask_application(
     scope: ScopeDep,
     audit_recorder: AuditDep,
     telemetry: TelemetryDep,
+    settings: SettingsDep,
     request: Request,
 ):
     """Answer a question using the application's stored configuration.
@@ -222,6 +260,7 @@ async def ask_application(
             llm=provider,
             scope=scope,
             reranker=reranker,
+            context_window=context_window(application, settings),
         )
         audit.answer, audit.hits, audit.model, audit.details = result.answer, result.hits, result.model, result.details
         audit.note_rerank(result.rerank)

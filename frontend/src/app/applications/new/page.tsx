@@ -7,7 +7,7 @@ import { applicationsApi, knowledgeBasesApi } from "@/lib/api/resources";
 import type { ApplicationCreate } from "@/lib/api/types";
 import { slugify } from "@/lib/slug";
 import { KnowledgeBasePicker } from "../KnowledgeBasePicker";
-import { ModelFields, type ModelValue } from "../ModelFields";
+import { contextWindowValue, ModelFields, type ModelValue } from "../ModelFields";
 
 interface Form extends ModelValue {
   name: string;
@@ -30,6 +30,7 @@ const INITIAL: Form = {
   llmEndpoint: "",
   llmApiKeyRef: "",
   llmModel: "llama3.2:1b",
+  contextWindow: "",
   temperature: 0,
   maxTokens: 1024,
   citationsEnabled: true,
@@ -73,6 +74,7 @@ export default function NewApplicationPage() {
         llm_endpoint: form.llmEndpoint || undefined,
         llm_api_key_ref: form.llmApiKeyRef || undefined,
         llm_model: form.llmModel,
+        context_window: contextWindowValue(form) ?? undefined,
         temperature: form.temperature,
         max_tokens: form.maxTokens,
         citations_enabled: form.citationsEnabled,

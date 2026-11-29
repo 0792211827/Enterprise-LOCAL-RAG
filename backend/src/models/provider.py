@@ -13,6 +13,7 @@ def _utcnow() -> datetime:
 
 
 LLM_API_KEY_REF = "llm_api_key_ref"
+CONTEXT_WINDOW = "context_window"
 
 
 class ModelProvider(Base):
@@ -84,3 +85,18 @@ class ModelConfiguration(Base):
         else:
             params.pop(LLM_API_KEY_REF, None)
         self.generation_params = params  # a fresh dict, so SQLAlchemy sees the change
+
+    @property
+    def context_window(self):
+        """The model's Context window in tokens, or None to use the operator's default. Kept in ``generation_params``
+        for the same reason as the key reference."""
+        return (self.generation_params or {}).get(CONTEXT_WINDOW)
+
+    @context_window.setter
+    def context_window(self, value):
+        params = dict(self.generation_params or {})
+        if value:
+            params[CONTEXT_WINDOW] = value
+        else:
+            params.pop(CONTEXT_WINDOW, None)
+        self.generation_params = params

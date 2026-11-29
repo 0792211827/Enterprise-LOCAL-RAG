@@ -54,9 +54,9 @@ class ProviderRepository:
         return self.session.get(ModelConfiguration, configuration_id)
 
     def update_configuration(self, configuration: ModelConfiguration, data: dict) -> ModelConfiguration:
-        """Apply changes; unlike ``update``, an empty string or null clears an endpoint or key."""
+        """Apply changes; unlike ``update``, an empty string or null clears an endpoint, key or Context window."""
         for key, value in data.items():
-            if key in ("llm_endpoint", "llm_api_key_ref"):
+            if key in ("llm_endpoint", "llm_api_key_ref", "context_window"):
                 setattr(configuration, key, value or None)
             elif value is not None:
                 setattr(configuration, key, value)

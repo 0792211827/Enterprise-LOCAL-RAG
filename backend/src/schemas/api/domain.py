@@ -12,7 +12,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from src.config import get_settings
 from src.models.enums import ProviderKind, ProviderType, RAGStrategy
-from src.models.provider import LLM_API_KEY_REF
+from src.models.provider import CONTEXT_WINDOW, LLM_API_KEY_REF
 from src.services.providers.llm.registry import ENV_REFERENCE_PREFIX
 
 
@@ -299,6 +299,31 @@ class ProviderTestResult(BaseModel):
 # --------------------------------------------------------------------------- #
 # RAG applications
 # --------------------------------------------------------------------------- #
+class ApplicationContext(BaseModel):
+    """An Application's Context settings. Any left out keep their current value (or the operator's default)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The fraction of the model's Context window one request may use.
+    usable_fraction: Optional[float] = None
+    # How the budget left after the system prompt and question is split, in percent (summing to 100).
+    passages_share: Optional[int] = None
+    history_share: Optional[int] = None
+    attachments_share: Optional[int] = None
+    # Passages always kept, however tight the budget.
+    min_passages: Optional[int] = None
+
+
+class ApplicationContextResponse(BaseModel):
+    """The Context settings in force: the Application's own, with the operator's defaults for the rest."""
+
+    usable_fraction: float
+    passages_share: int
+    history_share: int
+    attachments_share: int
+    min_passages: int
+
+
 class ApplicationCreate(RejectsServerControlled):
     server_controlled = ("retrieval_mode", "top_k", "score_threshold")
 
@@ -316,6 +341,8 @@ class ApplicationCreate(RejectsServerControlled):
     # or, for compatibility, the key itself.
     llm_api_key_ref: Optional[str] = None
     llm_model: str = "llama3.2:1b"
+    # The model's Context window in tokens; empty means the operator's default (CONTEXT__DEFAULT_WINDOW).
+    context_window: Optional[int] = None
     embedding_provider: str = Field(default_factory=_default_embedding_provider)
     embedding_model: str = Field(default_factory=_default_embedding_model)
     vlm_enabled: bool = False
@@ -327,6 +354,7 @@ class ApplicationCreate(RejectsServerControlled):
     max_tokens: int = Field(1024, ge=1, le=32768)
     streaming_enabled: bool = True
     citations_enabled: bool = True
+    context: Optional[ApplicationContext] = None
 
 
 class ApplicationUpdate(BaseModel):
@@ -342,6 +370,9 @@ class ApplicationUpdate(BaseModel):
     llm_endpoint: Optional[str] = None
     llm_api_key_ref: Optional[str] = None
     llm_model: Optional[str] = None
+    # Null clears it back to the operator's default.
+    context_window: Optional[int] = None
+    context: Optional[ApplicationContext] = None
 
 
 class ModelConfigurationResponse(BaseModel):
@@ -359,11 +390,13 @@ class ModelConfigurationResponse(BaseModel):
     generation_params: Optional[dict]
     # An `env:NAME` reference is shown as is; a literal key is never returned.
     llm_api_key_ref: Optional[str] = None
+    # None means the operator's default window applies.
+    context_window: Optional[int] = None
 
     @field_validator("generation_params")
     @classmethod
     def _hide_key_reference(cls, value):
-        return {k: v for k, v in value.items() if k != LLM_API_KEY_REF} if value else value
+        return {k: v for k, v in value.items() if k not in (LLM_API_KEY_REF, CONTEXT_WINDOW)} if value else value
 
     @field_validator("llm_api_key_ref")
     @classmethod
@@ -384,6 +417,7 @@ class ApplicationResponse(BaseModel):
     citations_enabled: bool
     knowledge_bases: List[KnowledgeBaseResponse] = Field(default_factory=list)
     model_configuration: Optional[ModelConfigurationResponse] = None
+    context: Optional[ApplicationContextResponse] = None
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
     # Populated only on the create response, where the auto-provisioned key's

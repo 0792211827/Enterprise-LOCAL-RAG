@@ -87,6 +87,18 @@ test.describe("asking and reading an answer", () => {
     await captureAll(page, "chat-answer");
   });
 
+  test("notes when earlier messages were left out to fit, and only then", async ({ page }) => {
+    const api = await openChat(page, (s) => s.streamAnswer({ text: "You get 25 days.", turnsTrimmed: 4 }));
+    await ask(page, "And next year?");
+    await expect(page.getByText("You get 25 days.")).toBeVisible();
+    await expect(page.getByText("Earlier messages were trimmed to fit")).toBeVisible();
+
+    api.streamAnswer({ text: "Still 25 days." });
+    await ask(page, "And the year after?");
+    await expect(page.getByText("Still 25 days.")).toBeVisible();
+    await expect(page.getByText("Earlier messages were trimmed to fit")).toHaveCount(1);
+  });
+
   test("Enter sends and Shift+Enter breaks the line", async ({ page }) => {
     await openChat(page);
     const box = page.getByRole("textbox", { name: "Your question" });

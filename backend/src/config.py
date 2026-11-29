@@ -454,8 +454,9 @@ class ChatSettings(BaseConfigSettings):
 
     # Days after a Conversation's last message that it is purged, with everything attached; 0 keeps forever.
     retention_days: int = Field(default=90, ge=0)
-    # How many of the latest messages of a Conversation a follow-up question is given as context.
-    history_messages: int = Field(default=10, ge=0)
+    # The most earlier messages of a Conversation a follow-up is given; the Application's Context budget decides how
+    # many of those (newest first) actually fit. 0 turns history off: every question stands alone.
+    history_messages: int = Field(default=50, ge=0)
 
     # Per-user limits, so one employee cannot starve the shared GPUs. 0 turns a limit off. They live in Redis
     # (shared by every API worker); if Redis is unreachable each worker keeps its own in-memory count instead,
@@ -481,6 +482,42 @@ class ChatSettings(BaseConfigSettings):
     # the control and the API refuses images with a clear error.
     images_enabled: bool = False
     image_max_mb: int = Field(default=10, ge=1)
+
+
+class ContextSettings(BaseConfigSettings):
+    """Context management: the defaults and hard caps behind every Application's Context budget."""
+
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILES,
+        env_prefix="CONTEXT__",
+        extra="ignore",
+        frozen=True,
+        case_sensitive=False,
+    )
+
+    # The Context window (tokens) of a model configuration that records none, and the most one may record.
+    default_window: int = Field(default=8192, ge=1)
+    max_window: int = Field(default=262144, ge=1)
+
+    # An Application's Context budget is its window times the usable fraction, less the safety margin (token counts
+    # are estimates). Defaults apply to Applications that set none; the max_ values cap what an Admin may set.
+    default_usable_fraction: float = Field(default=0.6, gt=0, le=1)
+    max_usable_fraction: float = Field(default=0.9, gt=0, le=1)
+    safety_margin: float = Field(default=0.1, ge=0, lt=1)
+    # How the budget left after the system prompt and question is split (percentages summing to 100). A share one
+    # category does not use flows to the others.
+    default_passages_share: int = Field(default=50, ge=0, le=100)
+    default_history_share: int = Field(default=30, ge=0, le=100)
+    default_attachments_share: int = Field(default=20, ge=0, le=100)
+    # Passages always kept, however tight the budget; and the most retrieved for one answer, however large it is.
+    default_min_passages: int = Field(default=3, ge=0)
+    max_passages: int = Field(default=50, ge=1)
+
+    @model_validator(mode="after")
+    def _shares_make_a_whole(self) -> "ContextSettings":
+        if self.default_passages_share + self.default_history_share + self.default_attachments_share != 100:
+            raise ValueError("CONTEXT__DEFAULT_PASSAGES_SHARE, _HISTORY_SHARE and _ATTACHMENTS_SHARE must sum to 100")
+        return self
 
 
 class Settings(BaseConfigSettings):
@@ -514,6 +551,7 @@ class Settings(BaseConfigSettings):
     audit: AuditSettings = Field(default_factory=AuditSettings)
     otel: OtelSettings = Field(default_factory=OtelSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
 
     @property
     def default_llm_model(self) -> str:

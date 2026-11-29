@@ -12,7 +12,12 @@ export interface ModelValue {
   llmEndpoint: string;
   llmApiKeyRef: string;
   llmModel: string;
+  /** Digits, or blank for the operator's default. */
+  contextWindow: string;
 }
+
+/** The Context window to send: a number, or null when blank. */
+export const contextWindowValue = (value: ModelValue): number | null => (value.contextWindow.trim() ? Number(value.contextWindow) : null);
 
 /** The provider and model an Application answers with. Credentials are `env:NAME` references only. */
 export function ModelFields({ value, onChange }: { value: ModelValue; onChange: (patch: Partial<ModelValue>) => void }) {
@@ -108,6 +113,26 @@ export function ModelFields({ value, onChange }: { value: ModelValue; onChange: 
             Could not list models from this provider, so type the name.{models.data.detail ? ` (${models.data.detail})` : ""}
           </p>
         )}
+      </div>
+
+      <div>
+        <label className="label" htmlFor="model-context-window">
+          Context window (tokens)
+        </label>
+        <input
+          id="model-context-window"
+          className="input max-w-[12rem] font-mono"
+          type="number"
+          min={1}
+          step={1}
+          inputMode="numeric"
+          value={value.contextWindow}
+          onChange={(e) => onChange({ contextWindow: e.target.value })}
+          placeholder="Operator default"
+        />
+        <p className="mt-1.5 text-xs text-muted">
+          How much the model reads at once: question, history and passages together. Ollama is told it with each request; for an OpenAI-compatible server, enter what it was started with (for vLLM, --max-model-len). Leave blank for the default your operator set.
+        </p>
       </div>
 
       {!value.llmProviderId && (

@@ -40,6 +40,7 @@ export const application = (over: Record<string, unknown> = {}) => ({
     vlm_provider: null,
     vlm_model: null,
     generation_params: { temperature: 0, max_tokens: 1024 },
+    context_window: null as number | null,
   },
   created_at: NOW,
   updated_at: NOW,

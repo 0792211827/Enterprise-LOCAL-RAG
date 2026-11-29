@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Callout, Icon, StatusBadge, Toggle, useToast } from "@/components/ui";
 import { applicationsApi, systemApi } from "@/lib/api/resources";
 import type { Application } from "@/lib/api/types";
-import { ModelFields, type ModelValue } from "../ModelFields";
+import { contextWindowValue, ModelFields, type ModelValue } from "../ModelFields";
 
 interface Check {
   label: string;
@@ -78,6 +78,7 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
     llmEndpoint: mc?.llm_endpoint ?? "",
     llmApiKeyRef: mc?.llm_api_key_ref?.startsWith("env:") ? mc.llm_api_key_ref : "",
     llmModel: mc?.llm_model ?? "",
+    contextWindow: mc?.context_window ? String(mc.context_window) : "",
   });
 
   const save = useMutation({
@@ -92,6 +93,7 @@ export function OverviewTab({ app, onDelete }: { app: Application; onDelete: () 
         llm_endpoint: model.llmEndpoint,
         llm_api_key_ref: model.llmApiKeyRef,
         llm_model: model.llmModel,
+        context_window: contextWindowValue(model),
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["app", app.id] });

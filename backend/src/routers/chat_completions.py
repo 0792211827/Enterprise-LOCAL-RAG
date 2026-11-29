@@ -49,6 +49,7 @@ from src.schemas.api.domain import (
 )
 from src.services.access import resolve_scope
 from src.services.applications import answer_for_application, prepare_stream, scope_application
+from src.services.applications.context import context_window
 from src.services.audit import AuditContext, QueryAudit, audited_query, audited_stream
 from src.services.providers.llm.registry import ProviderConfigurationError
 
@@ -155,6 +156,7 @@ async def create_chat_completion(
                 system_prompt_override=system_override,
                 scope=scope,
                 reranker=reranker,
+                context_window=context_window(application, settings),
             )
         except BaseException as exc:
             audit.record_after_abort(exc)
@@ -181,6 +183,7 @@ async def create_chat_completion(
             system_prompt_override=system_override,
             scope=scope,
             reranker=reranker,
+            context_window=context_window(application, settings),
         )
         audit.answer, audit.hits, audit.model, audit.details = result.answer, result.hits, result.model, result.details
         audit.note_rerank(result.rerank)
