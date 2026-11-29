@@ -27,7 +27,8 @@ async function parseError(res: Response): Promise<never> {
   } catch {
     /* non-JSON error body */
   }
-  if (res.status === 403) {
+  // Other 403s (a URL host that is not allowed, say) already say why, and are not about the caller's role.
+  if (res.status === 403 && /role/i.test(detail)) {
     detail = `Your account's role doesn't permit this action (${detail}).`;
   }
   throw new ApiError(res.status, detail);

@@ -18,7 +18,8 @@ from src.dependencies import (
     get_opensearch_client,
     get_retrieval_scope,
 )
-from src.main import audit_write_failed
+from src.exceptions import LLMException, OllamaException
+from src.main import audit_write_failed, llm_failed
 from src.routers import applications, chat_completions, knowledge_bases
 from src.services.access import RetrievalScope
 from src.services.audit import AuditWriteError, DatabaseAuditRecorder
@@ -65,6 +66,7 @@ def app(factory, llm, opensearch):
     for module in (knowledge_bases, applications, chat_completions):
         application.include_router(module.router)
     application.add_exception_handler(AuditWriteError, audit_write_failed)
+    application.add_exception_handler(LLMException, llm_failed)
 
     def _session():
         session = factory()
@@ -141,6 +143,17 @@ class TestPlayground:
 
         [event] = _queries(factory)
         assert (event.outcome, event.error_code) == ("error", "RuntimeError")
+
+    def test_a_model_failure_is_a_readable_502_not_a_bare_500(self, client, llm):
+        assistant, _ = _assistant(client)
+        llm.generate_rag_answer.side_effect = OllamaException("Generation failed: 500")
+        response = client.post(f"/api/v1/applications/{assistant['id']}/ask", json={"query": "q"})
+        assert response.status_code == 502
+        assert "Generation failed: 500" in response.json()["detail"]
+
+        response = TestChatCompletions()._ask(client, assistant["slug"])
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "model_unavailable"
 
     def test_unknown_application_records_no_query(self, client, factory):
         client.post("/api/v1/applications/00000000-0000-0000-0000-000000000000/ask", json={"query": "q"})

@@ -6,6 +6,7 @@ portable ``GUID`` column type), so no PostgreSQL/OpenSearch/Redis is required.
 
 import json
 import uuid
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -27,6 +28,7 @@ from src.dependencies import (
     get_opensearch_client,
     get_settings,
 )
+from src.models import KnowledgeBase
 from src.routers import (
     api_keys,
     applications,
@@ -111,6 +113,20 @@ def test_knowledge_base_crud(client):
     # delete
     assert client.delete(f"/api/v1/knowledge-bases/{kb_id}").status_code == 204
     assert client.get(f"/api/v1/knowledge-bases/{kb_id}").status_code == 404
+
+
+def test_reading_a_knowledge_base_corrects_stale_counts_without_touching_updated_at(client, session_factory):
+    kb_id = client.post("/api/v1/knowledge-bases", json={"name": "Stale"}).json()["id"]
+    with session_factory() as session:
+        kb = session.get(KnowledgeBase, uuid.UUID(kb_id))
+        kb.document_count, kb.updated_at = 5, datetime(2026, 1, 1)
+        session.commit()
+
+    for path in ("/api/v1/knowledge-bases", f"/api/v1/knowledge-bases/{kb_id}"):
+        body = client.get(path).json()
+        body = body[0] if isinstance(body, list) else body
+        assert body["document_count"] == 0
+        assert body["updated_at"].startswith("2026-01-01")
 
 
 def test_knowledge_base_not_found(client):

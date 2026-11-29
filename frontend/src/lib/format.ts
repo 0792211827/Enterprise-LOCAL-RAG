@@ -1,11 +1,16 @@
+/** The API serialises most timestamps as UTC without a zone suffix; `new Date` would read those as local time. */
+export function parseTimestamp(ts: string): Date {
+  return new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(ts) || !/T\d/.test(ts) ? ts : `${ts}Z`);
+}
+
 export function formatDateTime(ts: string | null | undefined): string {
-  return ts ? new Date(ts).toLocaleString() : "—";
+  return ts ? parseTimestamp(ts).toLocaleString() : "—";
 }
 
 /** "3 minutes ago", "2 days ago"; falls back to the date for anything older than a month. */
 export function timeAgo(ts: string | null | undefined, now: number = Date.now()): string {
   if (!ts) return "—";
-  const seconds = Math.max(0, Math.round((now - new Date(ts).getTime()) / 1000));
+  const seconds = Math.max(0, Math.round((now - parseTimestamp(ts).getTime()) / 1000));
   if (seconds < 60) return "just now";
   const units: [number, string][] = [
     [60 * 60 * 24 * 30, ""],
@@ -15,7 +20,7 @@ export function timeAgo(ts: string | null | undefined, now: number = Date.now())
   ];
   for (const [size, unit] of units) {
     if (seconds >= size) {
-      if (!unit) return new Date(ts).toLocaleDateString();
+      if (!unit) return parseTimestamp(ts).toLocaleDateString();
       const n = Math.floor(seconds / size);
       return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
     }

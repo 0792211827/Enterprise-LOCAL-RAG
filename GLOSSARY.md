@@ -17,8 +17,20 @@ Text a vision model writes about an image inside a Document, together with the p
 _Avoid_: Caption, alt text, OCR
 
 **Application**:
-A named, admin-configured way of answering questions: it attaches Knowledge Bases to a prompt, a model choice and the platform's retrieval settings (set by the operator, not by admins).
+A named, admin-configured way of answering questions: it attaches Knowledge Bases to a prompt, a model choice, a Context budget (set by an Admin) and the platform's retrieval settings (set by the operator, not by admins).
 _Avoid_: Bot, assistant, agent, app
+
+**Context window**:
+The most text, counted in tokens, that a model can read in one request. It belongs to the model, and an Admin records it for each model an Application uses.
+_Avoid_: Context length, max tokens
+
+**Context budget**:
+The share of the Context window an Application lets one request use, divided among the system prompt, the question, retrieved passages, earlier turns of the Conversation and Attachments. It is deliberately smaller than the whole window: a fuller prompt is slower and makes the model worse at finding what matters. An Admin sets it per Application, within limits the operator sets.
+_Avoid_: Token limit, prompt size
+
+**Conversation summary**:
+Text a model writes to stand in for the oldest turns of a Conversation once they no longer fit the Context budget. It is private to the Conversation, removed with it, and never held by the Audit log or Telemetry.
+_Avoid_: Memory, recap
 
 **Grant**:
 Permission for a Principal to read a Knowledge Base. Grants only add access.

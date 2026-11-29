@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from src.auth import Role, make_authenticator, require_role
 from src.config import get_settings
 from src.db.factory import make_database
+from src.exceptions import LLMException, OllamaConnectionError, OllamaTimeoutError
 from src.logging_setup import configure_logging
 from src.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
 from src.middleware.audit import AuditMiddleware
@@ -195,6 +196,25 @@ async def audit_write_failed(request: Request, exc: AuditWriteError) -> JSONResp
             content={"error": {"message": message, "type": "server_error", "param": None, "code": "audit_unavailable"}},
         )
     return JSONResponse(status_code=503, content={"detail": message})
+
+
+@app.exception_handler(LLMException)
+async def llm_failed(request: Request, exc: LLMException) -> JSONResponse:
+    """The model could not answer. Handled here so the caller gets a readable error with CORS headers, not a bare 500."""
+    if isinstance(exc, OllamaTimeoutError):
+        code = 504
+    elif isinstance(exc, OllamaConnectionError):
+        code = 503
+    else:
+        code = 502
+    logger.error("Model request failed: %s", exc)
+    message = f"The language model could not answer: {exc}"
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(
+            status_code=code,
+            content={"error": {"message": message, "type": "server_error", "param": None, "code": "model_unavailable"}},
+        )
+    return JSONResponse(status_code=code, content={"detail": message})
 
 
 # CORS for the Admin Control Plane frontend. Origins are configurable via the

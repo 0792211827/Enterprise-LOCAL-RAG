@@ -75,6 +75,24 @@ class TestAgenticAskEndpoint:
         assert len(data["reasoning_steps"]) > 0
         assert data["retrieval_attempts"] == 1
 
+    def test_sources_fall_back_to_the_retrieved_documents(self, client, mock_agentic_rag_service):
+        """The agent's own source list is empty; the answer must still say which Documents it was built from."""
+        mock_agentic_rag_service.ask.return_value = {
+            "query": "q",
+            "answer": "a",
+            "sources": [],
+            "retrieved_hits": [
+                {"title": "remote-work.md", "document_id": "d1", "chunk_text": "x"},
+                {"title": "remote-work.md", "document_id": "d1", "chunk_text": "y"},
+                {"title": "", "document_id": "d2", "chunk_text": "z"},
+            ],
+            "reasoning_steps": [],
+            "retrieval_attempts": 1,
+        }
+        data = client.post("/api/v1/ask-agentic", json={"query": "q"}).json()
+        assert data["sources"] == ["remote-work.md", "d2"]
+        assert data["chunks_used"] == 3
+
     def test_ask_agentic_minimal_request(self, client, mock_agentic_rag_service):
         """Test agentic RAG with minimal required fields."""
         response = client.post(

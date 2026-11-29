@@ -74,6 +74,14 @@ async def ask_agentic(
         return response
 
 
+def _source_titles(sources: list, hits: list) -> list[str]:
+    """What the answer drew on: the agent's own graded sources, else the Documents its retrievals returned."""
+    titles = [s if isinstance(s, str) else s.get("title") or s.get("document_id") for s in sources]
+    if not titles:
+        titles = [hit.get("title") or hit.get("document_id") for hit in hits]
+    return list(dict.fromkeys(t for t in titles if t))
+
+
 async def _run_agent(request, agentic_rag, principal, decision) -> tuple[AgenticAskResponse, list, Optional[str]]:
     """Run the agent; returns the response, the agent's raw sources and whether reranking was applied or skipped."""
     # A caller who may read nothing gets a refusal, not an agent run: with no
@@ -99,11 +107,12 @@ async def _run_agent(request, agentic_rag, principal, decision) -> tuple[Agentic
         )
 
         sources = result.get("sources", [])
+        hits = result.get("retrieved_hits", [])
         response = AgenticAskResponse(
             query=result["query"],
             answer=result["answer"],
-            sources=sources,
-            chunks_used=request.top_k,
+            sources=_source_titles(sources, hits),
+            chunks_used=len(hits) or request.top_k,
             search_mode="hybrid" if request.use_hybrid else "bm25",
             reasoning_steps=result.get("reasoning_steps", []),
             retrieval_attempts=result.get("retrieval_attempts", 0),

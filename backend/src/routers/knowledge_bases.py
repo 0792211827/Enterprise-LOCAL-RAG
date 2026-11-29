@@ -4,6 +4,7 @@ from typing import List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
+from sqlalchemy.orm.attributes import set_committed_value
 from src.auth import Principal, Role
 from src.config import split_csv
 from src.dependencies import OpenSearchDep, PrincipalDep, SessionDep, SettingsDep
@@ -33,8 +34,9 @@ def refresh_counts(kb: KnowledgeBase, session) -> KnowledgeBase:
     reports documents that no longer exist.
     """
     doc_repo = DocumentRepository(session)
-    kb.document_count = doc_repo.count(kb.id)
-    kb.chunk_count = doc_repo.count_chunks(kb.id)
+    # Committed values, so the stale row is not flushed and updated_at is not bumped by a read.
+    set_committed_value(kb, "document_count", doc_repo.count(kb.id))
+    set_committed_value(kb, "chunk_count", doc_repo.count_chunks(kb.id))
     return kb
 
 

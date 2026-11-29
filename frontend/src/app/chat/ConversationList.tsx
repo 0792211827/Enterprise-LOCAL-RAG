@@ -3,6 +3,7 @@ import { Check, Pencil, Plus, Trash2 } from "lucide-react";
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, Modal } from "@/components/ui";
 import type { ConversationSummary } from "@/lib/api/types";
+import { parseTimestamp } from "@/lib/format";
 
 const GROUPS = ["Today", "Yesterday", "Previous 7 days", "Previous 30 days", "Older"] as const;
 type Group = (typeof GROUPS)[number];
@@ -10,7 +11,7 @@ type Group = (typeof GROUPS)[number];
 const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 
 function groupOf(iso: string, now: Date): Group {
-  const days = Math.round((startOfDay(now) - startOfDay(new Date(iso))) / 86_400_000);
+  const days = Math.round((startOfDay(now) - startOfDay(parseTimestamp(iso))) / 86_400_000);
   if (days <= 0) return "Today";
   if (days === 1) return "Yesterday";
   if (days <= 7) return "Previous 7 days";
