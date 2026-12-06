@@ -51,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -S warning deploy/ragctl deploy/install.sh deploy/model-host/ragctl-models deploy/smoke/run.sh
+        run: shellcheck -S warning deploy/ragctl deploy/install.sh deploy/model-host/ragctl-models deploy/smoke/run.sh deploy/smoke/install-test.sh
       - name: compose files are valid
         run: |
           printf 'RAG_VERSION=ci\nPOSTGRES_PASSWORD=x\nREDIS_PASSWORD=x\nRAG_PUBLIC_URL=https://example.com\nRAG_SITE_ADDRESS=example.com\nRAG_TLS=internal\nKEYCLOAK_ADMIN_PASSWORD=x\nRAG_FIRST_ADMIN_PASSWORD=x\nGRAFANA_ADMIN_PASSWORD=x\n' > /tmp/ci.env

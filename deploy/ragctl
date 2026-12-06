@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ragctl: install and operate Enterprise Local RAG on one Linux VM (Ubuntu 22.04/24.04 LTS).
 #
-#   ragctl install                    first-time setup (asks questions; see --help for unattended use)
-#   ragctl status                     containers, health, model endpoints, last backup
+#   ragctl install [--force]          first-time setup; --force applies it again, keeping secrets and data
+#   ragctl status                     containers, health, model endpoints, last backup (exit 1 if anything is unwell)
 #   ragctl logs [service]             follow logs (api, frontend, caddy, keycloak, postgres, opensearch, redis)
 #   ragctl upgrade [--to vX.Y.Z]      backup, then move to the latest (or given) release
 #   ragctl backup [--keep N]          encrypted backup to /var/backups/enterprise-rag (default keep 7)
@@ -88,13 +88,24 @@ dc() {
   docker compose --project-directory "$RAG_HOME" -p "$(project)" "${args[@]}" --env-file "$ENV_FILE" "$@"
 }
 installed() { [ -f "$ENV_FILE" ] && [ -f "$RAG_HOME/compose.yml" ]; }
+# Written only when `ragctl install` finishes, so a failed install can simply be run again. Installs made before
+# the stamp existed are recognised by the backup cron job, which is also written only at the end.
+STAMP_FILE="$RAG_HOME/INSTALLED"
+install_complete() { [ -f "$STAMP_FILE" ] || { installed && [ -f "$CRON_FILE" ]; }; }
 need_installed() { installed || die "not installed in $RAG_HOME; run: sudo ragctl install"; }
 
 # Run a python one-liner from the API image (no host Python packages needed).
 api_py() { dc run --rm --no-deps -T api python "$@"; }
 
 # ── host preparation ─────────────────────────────────────────────────────────────────────────────────────────────
-mem_mb() { awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo; }
+# Memory this host may use, in MB: the RAM, or a smaller cgroup limit when the system runs in one (LXC, containers).
+mem_mb() {
+  local mem limit
+  mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  limit=$(cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null | head -n1 || true)
+  if [[ "$limit" =~ ^[0-9]+$ ]] && [ $((limit / 1048576)) -lt "$mem" ]; then mem=$((limit / 1048576)); fi
+  echo "$mem"
+}
 
 check_host() {
   [ -r /etc/os-release ] && . /etc/os-release
@@ -122,6 +133,7 @@ prepare_host() {
   fi
   docker compose version >/dev/null 2>&1 || apt-get install -y -qq docker-compose-plugin >/dev/null
   systemctl enable --now docker >/dev/null 2>&1 || true
+  configure_docker_logs
 
   # OpenSearch needs this; see https://opensearch.org/docs/latest/install-and-configure/install-opensearch/docker/
   echo 'vm.max_map_count=262144' >/etc/sysctl.d/99-enterprise-rag.conf
@@ -130,13 +142,17 @@ prepare_host() {
   # A little swap keeps a 4 GB host from OOM-killing during a large ingestion.
   if [ "$(mem_mb)" -lt 7500 ] && [ -z "$(swapon --show 2>/dev/null)" ]; then
     log "Adding a 2 GB swap file"
-    fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
-    grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
-    echo 'vm.swappiness=10' >>/etc/sysctl.d/99-enterprise-rag.conf; sysctl -q -p /etc/sysctl.d/99-enterprise-rag.conf
+    if { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile; } 2>/dev/null; then
+      grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+      echo 'vm.swappiness=10' >>/etc/sysctl.d/99-enterprise-rag.conf; sysctl -q -p /etc/sysctl.d/99-enterprise-rag.conf
+    else
+      rm -f /swapfile
+      warn "could not add a swap file (this file system does not support one); continuing without swap"
+    fi
   fi
 
   if [ "${RAG_SKIP_FIREWALL:-0}" != "1" ]; then
-    local ssh_port=${SSH_CONNECTION##* }; ssh_port=${ssh_port:-22}
+    local ssh_port=${SSH_CONNECTION:-}; ssh_port=${ssh_port##* }; ssh_port=${ssh_port:-22}
     ufw allow "${ssh_port}/tcp" >/dev/null
     [ "$ssh_port" = 22 ] || ufw allow 22/tcp >/dev/null
     ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw allow 443/udp >/dev/null
@@ -145,6 +161,29 @@ prepare_host() {
 
   printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
     >/etc/apt/apt.conf.d/20auto-upgrades
+  systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+}
+
+# Cap every container's log (compose.yml caps its own services; this covers `docker run` and anything else).
+# An existing log setup is kept. Docker restarts only when the file changes, which is never on a re-run.
+configure_docker_logs() {
+  mkdir -p /etc/docker
+  local status=0
+  python3 - /etc/docker/daemon.json <<'PY' || status=$?
+import json, os, sys
+path = sys.argv[1]
+config = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
+if "log-driver" in config or "log-opts" in config:
+    sys.exit(3)
+config.update({"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}})
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+PY
+  case $status in
+    0) log "Capping Docker logs at 3 x 10 MB per container"; systemctl restart docker ;;
+    3) ;;
+    *) warn "could not read /etc/docker/daemon.json; Docker's own log rotation was not configured" ;;
+  esac
 }
 
 # ── model endpoints ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -297,7 +336,8 @@ configure_idp() {
     echo; echo "${B}Who signs users in?${N}"
     echo "  1) Bundled Keycloak (recommended if you have no identity provider; ~450 MB RAM)"
     echo "  2) My company's identity provider (Entra ID, Okta, Google, Keycloak, ... via OpenID Connect)"
-    ask RAG_IDP "Choose" 1
+    # A re-run keeps the earlier choice unless told otherwise.
+    ask RAG_IDP "Choose" "$(env_get RAG_IDP | grep . || echo 1)"
   fi
   case "$RAG_IDP" in
     1|keycloak)
@@ -427,7 +467,9 @@ cmd_install() {
   need_root install
   local force=0
   for a in "$@"; do case $a in --force) force=1 ;; --yes|-y) RAG_YES=1 ;; --unattended) NONINTERACTIVE=1 ;; esac; done
-  if installed && [ $force = 0 ]; then die "already installed in $RAG_HOME (use: ragctl status / ragctl upgrade; or install --force)"; fi
+  if install_complete && [ $force = 0 ]; then
+    die "already installed in $RAG_HOME (use: ragctl status / ragctl upgrade). To apply the install again, keeping secrets and data: ragctl install --force"
+  fi
   check_host
   prepare_host
 
@@ -435,14 +477,18 @@ cmd_install() {
   touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
 
   echo; echo "${B}Enterprise Local RAG — installation${N}"
-  local default_ip; default_ip=$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')
   RAG_ADDRESS="${RAG_DOMAIN:-${RAG_ADDRESS:-}}"
+  local default_ip; default_ip=$(env_get RAG_SITE_ADDRESS)
+  if [ -z "$RAG_ADDRESS" ] && [ -z "$default_ip" ]; then
+    default_ip=$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')
+  fi
   ask RAG_ADDRESS "Domain name pointing at this VM (or leave the IP for a self-signed certificate)" "$default_ip"
   if [[ "$RAG_ADDRESS" =~ ^[0-9.]+$ ]] || [[ "$RAG_ADDRESS" == *:* ]]; then
     env_set RAG_SITE_ADDRESS "$RAG_ADDRESS"; env_set RAG_TLS internal
     warn "No domain: browsers will warn about the self-signed certificate once. Use a domain for a trusted one."
   else
-    ask RAG_ACME_EMAIL "E-mail for Let's Encrypt certificate notices" "admin@$RAG_ADDRESS"
+    local acme_default; acme_default=$(env_get RAG_TLS); [[ "$acme_default" == *@* ]] || acme_default="admin@$RAG_ADDRESS"
+    ask RAG_ACME_EMAIL "E-mail for Let's Encrypt certificate notices" "$acme_default"
     env_set RAG_SITE_ADDRESS "$RAG_ADDRESS"; env_set RAG_TLS "$RAG_ACME_EMAIL"
   fi
   env_set RAG_PUBLIC_URL "https://$RAG_ADDRESS"
@@ -481,6 +527,7 @@ cmd_install() {
   public_check
   install_cron
   write_credentials
+  printf '%s %s\n' "$(env_get RAG_VERSION)" "$(date -u +%FT%TZ)" >"$STAMP_FILE"
   echo
   echo "${G}${B}Installed.${N} Open ${B}$(env_get RAG_PUBLIC_URL)${N}"
   echo "Credentials and the backup key are in ${B}$CREDS_FILE${N} (root only). Copy the backup key somewhere safe:"
@@ -515,21 +562,36 @@ build_images() {
 
 cmd_status() {
   need_installed
+  local problems=()
   echo "${B}Version${N} $(env_get RAG_VERSION)   ${B}URL${N} $(env_get RAG_PUBLIC_URL)   ${B}Profiles${N} $(profiles)"
-  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  dc ps -a --format 'table {{.Service}}\t{{.Status}}'
+  local bad
+  bad=$(dc ps -a --format '{{.Service}} {{.State}} {{.Health}}' | awk '$2 != "running" || ($3 != "" && $3 != "healthy") {print $1}' | paste -sd' ' -)
+  [ -z "$bad" ] || problems+=("not healthy: $bad")
+  [ -n "$(dc ps -q api 2>/dev/null)" ] || problems+=("the API is not running")
   echo; echo "${B}Health${N}"
-  dc exec -T api python - <<'PY' || warn "API not reachable"
-import json, urllib.request
+  if ! dc exec -T api python - <<'PY'; then
+import json, sys, urllib.request
 h = json.load(urllib.request.urlopen("http://localhost:8000/api/v1/health", timeout=15))
 print(f"  overall: {h.get('status')}")
 for name, s in (h.get("services") or {}).items():
     print(f"  {name:<16} {s.get('status')}: {(s.get('message') or '')[:110]}")
+sys.exit(0 if h.get("status") == "ok" else 1)
 PY
+    problems+=("health is not ok")
+  fi
   echo; echo "${B}Model endpoints${N}"
-  dc exec -T api python -m src.cli.check_endpoints | sed 's/^/  /' || true
+  # pipefail carries check_endpoints' exit status through sed.
+  dc exec -T api python -m src.cli.check_endpoints | sed 's/^/  /' || problems+=("a model endpoint check failed")
   echo; echo "${B}Disk${N}  $(df -h / | awk 'NR==2 {print $4" free of "$2}')"
   local last; last=$(ls -1t "$BACKUP_DIR"/*.tar.gz.enc 2>/dev/null | head -n1 || true)
   echo "${B}Last backup${N}  ${last:-none yet}"
+  echo
+  if [ ${#problems[@]} -gt 0 ]; then
+    local p; for p in "${problems[@]}"; do warn "$p"; done
+    exit 1
+  fi
+  log "All services healthy and the model endpoints answer"
 }
 
 cmd_upgrade() {
@@ -564,6 +626,7 @@ cmd_upgrade() {
     exit 1
   fi
   public_check
+  install_complete && [ ! -f "$STAMP_FILE" ] && printf '%s %s\n' "$target" "$(date -u +%FT%TZ)" >"$STAMP_FILE"
   log "Now on $target"
 }
 
@@ -818,7 +881,7 @@ cmd_uninstall() {
     confirm "Stop and remove the containers (data is kept)?" || die "cancelled"
     dc --profile '*' down --remove-orphans || true
   fi
-  rm -f "$CRON_FILE" /usr/local/bin/ragctl
+  rm -f "$CRON_FILE" /usr/local/bin/ragctl "$STAMP_FILE"
   log "Uninstalled${purge:+ }$([ $purge = 1 ] && echo '(data deleted)' || echo "(data kept; reinstall with install.sh)")"
 }
 

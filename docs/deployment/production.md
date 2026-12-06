@@ -20,7 +20,7 @@ This guide installs Enterprise Local RAG on one Linux VM with a single command. 
 | Network | Ports 80 and 443 reachable by users; outbound HTTPS to ghcr.io and github.com | A DNS name pointing at the VM |
 | Models | An Inference endpoint for chat and one for embeddings (they can be the same) | A Model host on a GPU VM in the same private network |
 
-A 4 GB VM is fine for a small team (about 25 people). The installer detects 8 GB or more and gives the API and OpenSearch more memory and parallel ingestion. On a 4 GB VM it adds a 2 GB swap file.
+A 4 GB VM is fine for a small team (about 25 people). The installer detects 8 GB or more (or a smaller memory limit, when the system runs in a container) and gives the API and OpenSearch more memory and parallel ingestion. On a 4 GB VM it adds a 2 GB swap file.
 
 Disk use grows with your Documents: plan for about 3× the size of the files you upload.
 
@@ -53,7 +53,7 @@ The installer asks:
 
 Then it:
 
-- installs Docker;
+- installs Docker and the Compose plugin, and caps container logs at 3 × 10 MB;
 - sets up the firewall: SSH, 80 and 443 only;
 - turns on automatic security updates;
 - pulls the images;
@@ -63,6 +63,20 @@ Then it:
 - writes `/opt/enterprise-rag/credentials.txt` (root only).
 
 **Copy the backup key from that file somewhere safe.** Without it, a backup cannot be restored on another machine.
+
+A VM below the minimum (4 GB RAM, 2 vCPU, a 30 GB disk with 20 GB free) is refused before Docker, the firewall or any setting is touched.
+
+### Running the installer again
+
+If the install stops part-way (for example, a model endpoint did not answer), fix the cause and run the same command again. It picks up where it left off and keeps the secrets it already generated.
+
+Once an install has finished, running the installer again stops with "already installed". To apply the install again on purpose, for example after changing an answer, pass `--force`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo bash -s -- --force
+```
+
+A forced re-run keeps every secret, the backup key and all data. It reuses the domain or IP and the sign-in choice from the first install unless you give new ones. Unattended, set the same variables again.
 
 ### Unattended install
 
@@ -98,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/mai
 
 ### Before the first release is published, or with no internet access to GHCR
 
-`RAG_BUILD_FROM_SOURCE=1` clones the repository to `/opt/enterprise-rag/src` and builds the images on the VM. Building needs about 15 minutes and 4 GB of free RAM. `RAG_GIT_REF` selects the branch or tag.
+`RAG_BUILD_FROM_SOURCE=1` clones the repository to `/opt/enterprise-rag/src` and builds the images on the VM. Building needs about 15 minutes and 4 GB of free RAM. `RAG_GIT_REF` selects the branch, tag or commit. `RAG_GIT_URL` names another repository for the first clone; later runs fetch from that same one.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo RAG_BUILD_FROM_SOURCE=1 bash
@@ -130,7 +144,7 @@ All operations go through `ragctl`. It is installed at `/usr/local/bin/ragctl`; 
 
 | Command | What it does |
 |---|---|
-| `ragctl status` | Shows containers, health, model endpoints and the last backup |
+| `ragctl status` | Shows containers, health, model endpoints and the last backup. Exits 1 if a service is unhealthy, health is not `ok` or a model endpoint fails, so monitoring can run it. |
 | `ragctl logs [api]` | Follows logs |
 | `ragctl backup` | Takes an encrypted backup now. A daily backup also runs at 02:30, and the last 7 are kept in `/var/backups/enterprise-rag`. |
 | `ragctl restore <file>` | Restores a backup. This is also how you roll back. |
@@ -239,3 +253,30 @@ HTTPS is checked against Caddy's own root certificate rather than with certifica
 | `SMOKE_KEEP` | `0` | `1` leaves the stack running and prints the command that removes it |
 
 `deploy/smoke/` is not part of the release bundle.
+
+### Unattended install test (release checklist)
+
+The smoke test starts the stack directly. It does not run the installer on a bare machine, and CI cannot host one, because the test needs a privileged, systemd-booted container and builds the images inside it. So, before tagging a release (and after changing `install.sh` or `ragctl install`), run the install test from a checkout and record the result in the release notes:
+
+```bash
+make smoke-install                                # or: deploy/smoke/install-test.sh
+```
+
+It needs Docker that can run privileged containers (Docker Desktop, or a Linux host with cgroup v2), about 5 GB of free Docker memory, internet access, and 20 to 40 minutes. It tests the **committed** `HEAD`: the installer clones it from a git bundle, so commit first.
+
+The script boots a bare Ubuntu 24.04 container that has only systemd in it, with the stub Inference endpoint beside it. It runs this checkout's `install.sh` inside, unattended with `RAG_BUILD_FROM_SOURCE=1`, as an IP install with the bundled Keycloak, and checks that:
+
+1. with one vCPU (CPU affinity), the install is refused with "needs at least 2 vCPU (found 1)" before anything is configured;
+2. with an unreachable embedding endpoint, the install stops with a clear message, and the next run carries on without `--force`, keeping the secrets it generated;
+3. the install finishes with no prompts, and afterwards:
+   - Docker and the Compose plugin are installed, Docker logs are capped, and unattended security upgrades are on;
+   - `ragctl status` passes: every service is healthy, health is `ok`, and both model endpoints answer;
+   - ufw is active, denies incoming traffic by default, and allows only 22, 80 and 443;
+   - `/opt/enterprise-rag/.env` is owned by root with mode 600;
+   - the Docling models are cached;
+   - the platform answers through Caddy;
+4. running it again without `--force` is refused with a message that names `--force`. With `--force`, it keeps every secret, the backup key and a database row written beforehand, and `ragctl status` passes again.
+
+`INSTALL_TEST_KEEP=1` leaves the machine running (`docker exec -it <name> bash`). `INSTALL_TEST_MEMORY` (default `5g`) caps its memory.
+
+If you have a real Ubuntu 24.04 VM, the same steps apply there by hand: run the unattended install from section 3 with `RAG_BUILD_FROM_SOURCE=1`, check that `sudo ragctl status` passes, `sudo ufw status` lists only 22, 80 and 443, and `stat -c '%U %a' /opt/enterprise-rag/.env` prints `root 600`. Then re-run it with `-s -- --force` and check `ragctl status` again.

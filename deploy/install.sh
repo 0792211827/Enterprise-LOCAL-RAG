@@ -6,11 +6,14 @@
 #
 # Downloads the deployment files of a release into /opt/enterprise-rag, links `ragctl` (or `ragctl-models`)
 # into /usr/local/bin, then runs `ragctl install` (or `ragctl-models install`), which asks the remaining questions.
+# Arguments after `bash -s --` go to that install, e.g. `--force`, which applies a finished install again (keeping
+# its secrets and data). Re-running after a failed install needs no flag.
 #
 # Environment (all optional):
 #   RAG_VERSION=v1.2.3          install this release instead of the latest
 #   RAG_BUILD_FROM_SOURCE=1     no release needed: clone the repository and build the images on this VM
-#   RAG_GIT_REF=main            branch/tag to build when building from source
+#   RAG_GIT_REF=main            branch, tag or commit to build when building from source
+#   RAG_GIT_URL=...             repository to clone when building from source (default: the GitHub repository)
 #   RAG_HOME=/opt/enterprise-rag
 #   RAG_NONINTERACTIVE=1        never prompt; see docs/deployment/production.md for the variables to set
 set -Eeuo pipefail
@@ -55,7 +58,9 @@ if [ "${RAG_BUILD_FROM_SOURCE:-0}" = 1 ]; then
     git -C "$RAG_HOME/src" checkout -q "$ref"
     git -C "$RAG_HOME/src" pull -q --ff-only 2>/dev/null || true
   else
-    git clone -q --branch "$ref" "https://github.com/$REPO.git" "$RAG_HOME/src"
+    rm -rf "$RAG_HOME/src"
+    git clone -q "${RAG_GIT_URL:-https://github.com/$REPO.git}" "$RAG_HOME/src"
+    git -C "$RAG_HOME/src" checkout -q "$ref"
   fi
   version="source-$(git -C "$RAG_HOME/src" rev-parse --short HEAD)"
   bundle="$tmp/enterprise-rag-deploy"
