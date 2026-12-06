@@ -1,6 +1,6 @@
 # Enterprise Local RAG
 
-An on-premises retrieval-augmented answering platform. Company documents, prompts and model weights stay inside the company network; models are reached through pluggable inference endpoints.
+A local-first retrieval-augmented answering platform. The platform itself runs inside the company network and runs no models of its own; models are reached through pluggable Inference endpoints. Documents and prompts stay inside the network unless an Operator knowingly connects an Inference endpoint run by an outside vendor.
 
 ## Language
 
@@ -66,10 +66,14 @@ _Avoid_: Querier, customer
 
 **Admin**:
 A person who manages Knowledge Bases, Documents, Applications, Grants and keys.
-_Avoid_: Operator, superuser
+_Avoid_: superuser
+
+**Operator**:
+The person who installs, configures, upgrades and backs up the platform and sets its platform-wide settings. An Operator need not be an Admin.
+_Avoid_: Sysadmin, DevOps
 
 **Inference endpoint**:
-A network address serving a chat, embedding or reranking model, which can be swapped without changing the platform.
+A network address serving a chat, embedding or reranking model, which can be swapped without changing the platform. It may be self-hosted by the company or run by an outside vendor; with an outside vendor, the text sent to it leaves the company network. Swapping the embedding model means every Document must be embedded again before it can be found by meaning.
 _Avoid_: Backend, provider URL
 
 **Citation**:

@@ -1,7 +1,7 @@
 # ADR-0006: Telemetry uses OpenTelemetry and stays separate from the audit log
 
 - **Status:** Accepted and implemented (spec `.scratch/telemetry/spec.md`; operator docs `docs/deployment/telemetry.md`). Supersedes the "defer" note in FEATURE_REGISTER 3.12 and roadmap Phase 11.
-- **Context:** Operators need to see whether the platform is up, slow or erroring, how much capacity it uses (tokens, ingestion, dependency latency) and which Applications are used. The platform runs on-premises, so nothing may leave the company network. The audit log already records who did what, but it is a compliance record, not a performance tool.
+- **Context:** Operators need to see whether the platform is up, slow or erroring, how much capacity it uses (tokens, ingestion, dependency latency) and which Applications are used. The platform runs on-premises, so telemetry must never leave the company network. Model traffic may, but only when the Operator explicitly chooses a cloud Inference endpoint (ADR 0007). The audit log already records who did what, but it is a compliance record, not a performance tool.
 - **Decision:**
   - Instrument the API and the `connector` process with the vendor-neutral OpenTelemetry SDK, exporting to a self-hosted OTel Collector, then Prometheus (metrics) and Tempo (traces), viewed in Grafana. All of it is off by default and sits in an optional Compose profile, listening on localhost and the internal network only.
   - Telemetry is **not** merged into the audit log. They share only the `request_id`; the audit event's details also carry the trace ID.

@@ -5,6 +5,7 @@ import pytest
 from src.cli import reindex
 from src.config import Settings
 from src.services.opensearch.client import OpenSearchClient
+from src.services.opensearch.index_config_hybrid import embedding_meta
 
 from tests.opensearch_fakes import FakeCluster, FakeEmbeddings, chunk
 
@@ -143,3 +144,39 @@ def test_a_resumed_build_with_a_different_dimension_is_refused(legacy, monkeypat
     assert code == 1
     assert "delete" in capsys.readouterr().err.lower()
     assert legacy.resolve(ALIAS) == ALIAS
+
+
+def _guard_status(cluster, monkeypatch):
+    from src.services.opensearch.dimension_guard import check_index_embeddings
+
+    settings = Settings()
+    opensearch = OpenSearchClient(host="http://localhost:9200", settings=settings)
+    opensearch.client = cluster
+    return check_index_embeddings(opensearch, settings.embedding).status
+
+
+def test_re_embedding_records_the_configured_model_so_the_guard_clears(monkeypatch):
+    monkeypatch.setenv("EMBEDDING__MODEL", "new-model")
+    cluster = FakeCluster()
+    cluster.add_index(ALIAS, 3, "lucene", docs(3, 3), meta=embedding_meta("old-model", 3))
+    monkeypatch.setenv("EMBEDDING__DIMENSION", "3")
+    assert _guard_status(cluster, monkeypatch) == "mismatch"
+
+    code, _ = run(cluster, monkeypatch, "--re-embed")
+
+    assert code == 0
+    assert cluster.indices_data[cluster.resolve(ALIAS)]["meta"]["embedding"]["model"] == "new-model"
+    assert _guard_status(cluster, monkeypatch) == "ok"
+
+
+def test_a_plain_copy_keeps_the_recorded_model_and_points_at_re_embed(monkeypatch, capsys):
+    monkeypatch.setenv("EMBEDDING__MODEL", "new-model")
+    cluster = FakeCluster()
+    cluster.add_index(ALIAS, 3, "lucene", docs(3, 3), meta=embedding_meta("old-model", 3))
+
+    code, _ = run(cluster, monkeypatch)
+
+    assert code == 0
+    assert cluster.indices_data[cluster.resolve(ALIAS)]["meta"]["embedding"]["model"] == "old-model"
+    assert "--re-embed" in capsys.readouterr().out
+    assert _guard_status(cluster, monkeypatch) == "mismatch"

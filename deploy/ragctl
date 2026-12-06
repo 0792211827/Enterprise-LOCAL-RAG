@@ -1,0 +1,751 @@
+#!/usr/bin/env bash
+# ragctl: install and operate Enterprise Local RAG on one Linux VM (Ubuntu 22.04/24.04 LTS).
+#
+#   ragctl install                    first-time setup (asks questions; see --help for unattended use)
+#   ragctl status                     containers, health, model endpoints, last backup
+#   ragctl logs [service]             follow logs (api, frontend, caddy, keycloak, postgres, opensearch, redis)
+#   ragctl upgrade [--to vX.Y.Z]      backup, then move to the latest (or given) release
+#   ragctl backup [--keep N]          encrypted backup to /var/backups/enterprise-rag (default keep 7)
+#   ragctl restore <file> [--yes]     restore a backup (also the rollback path after a bad upgrade)
+#   ragctl models show|check|set-chat|set-embeddings|reindex
+#   ragctl enable|disable connector|telemetry
+#   ragctl config get KEY | set KEY VALUE | edit
+#   ragctl restart | stop | start
+#   ragctl uninstall [--purge]
+#
+# Models never run on this host (docs/adr/0007): chat and embeddings come from Inference endpoints, either a
+# Model host set up with `ragctl-models`, any OpenAI-compatible server, or a cloud vendor.
+set -Eeuo pipefail
+
+RAG_HOME="${RAG_HOME:-/opt/enterprise-rag}"
+BACKUP_DIR="${RAG_BACKUP_DIR:-/var/backups/enterprise-rag}"
+REPO="${RAG_REPO:-0792211827/Enterprise-LOCAL-RAG}"
+PROJECT="enterprise-rag"
+ENV_FILE="$RAG_HOME/.env"
+KEY_FILE="$RAG_HOME/backup.key"
+CREDS_FILE="$RAG_HOME/credentials.txt"
+NONINTERACTIVE="${RAG_NONINTERACTIVE:-0}"
+
+# ── output ───────────────────────────────────────────────────────────────────────────────────────────────────────
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
+log()  { printf '%s==>%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%sWARNING:%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%sERROR:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+trap 'die "command failed (line $LINENO): $BASH_COMMAND"' ERR
+
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo ragctl $*)"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+tty_ok() { [ "$NONINTERACTIVE" != "1" ] && { [ -t 0 ] || [ -r /dev/tty ]; }; }
+
+# ask VAR "Question" "default": uses $VAR if already set (unattended installs), else prompts on the terminal.
+ask() {
+  local var=$1 q=$2 def=${3:-} ans
+  if [ -n "${!var:-}" ]; then return; fi
+  if ! tty_ok; then
+    [ -n "$def" ] || die "$var is required in unattended mode"
+    printf -v "$var" '%s' "$def"; return
+  fi
+  read -r -p "$q${def:+ [$def]}: " ans </dev/tty || true
+  printf -v "$var" '%s' "${ans:-$def}"
+}
+ask_secret() {
+  local var=$1 q=$2 optional=${3:-} ans
+  if [ -n "${!var:-}" ]; then return; fi
+  if ! tty_ok; then [ "$optional" = optional ] && return; die "$var is required in unattended mode"; fi
+  read -r -s -p "$q: " ans </dev/tty || true; echo
+  printf -v "$var" '%s' "$ans"
+}
+confirm() {
+  local q=$1 ans
+  if [ "${RAG_YES:-0}" = "1" ]; then return 0; fi
+  tty_ok || return 1
+  read -r -p "$q [y/N]: " ans </dev/tty || true
+  [[ "$ans" =~ ^[Yy] ]]
+}
+secret() { openssl rand -hex "${1:-24}"; }
+
+# ── .env helpers ─────────────────────────────────────────────────────────────────────────────────────────────────
+env_get() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1 || true; }
+env_set() {
+  local k=$1 v=$2 tmp
+  touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  tmp=$(mktemp)
+  K="$k" V="$v" awk 'BEGIN{k=ENVIRON["K"]; v=ENVIRON["V"]; done=0}
+    index($0, k"=")==1 {print k"="v; done=1; next} {print}
+    END{if(!done) print k"="v}' "$ENV_FILE" >"$tmp"
+  cat "$tmp" >"$ENV_FILE"; rm -f "$tmp"
+}
+
+dc() { docker compose --project-directory "$RAG_HOME" -p "$PROJECT" -f "$RAG_HOME/compose.yml" --env-file "$ENV_FILE" "$@"; }
+installed() { [ -f "$ENV_FILE" ] && [ -f "$RAG_HOME/compose.yml" ]; }
+need_installed() { installed || die "not installed in $RAG_HOME; run: sudo ragctl install"; }
+
+# Run a python one-liner from the API image (no host Python packages needed).
+api_py() { dc run --rm --no-deps -T api python "$@"; }
+
+# ── host preparation ─────────────────────────────────────────────────────────────────────────────────────────────
+mem_mb() { awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo; }
+
+check_host() {
+  [ -r /etc/os-release ] && . /etc/os-release
+  case "${ID:-}" in ubuntu|debian) ;; *) warn "tested on Ubuntu 22.04/24.04 LTS; found ${PRETTY_NAME:-unknown OS}";; esac
+  local mem; mem=$(mem_mb)
+  [ "$mem" -ge 3500 ] || die "needs at least 4 GB RAM (found ${mem} MB)"
+  [ "$mem" -ge 7500 ] || warn "${mem} MB RAM: fine for small teams; 8 GB is recommended"
+  local free_gb; free_gb=$(df -Pk / | awk 'NR==2 {print int($4/1048576)}')
+  [ "$free_gb" -ge 20 ] || die "needs at least 20 GB free disk on / (found ${free_gb} GB)"
+}
+
+prepare_host() {
+  log "Preparing the host (packages, Docker, kernel settings, firewall, security updates)"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl openssl python3 ufw unattended-upgrades cron >/dev/null
+  if ! have docker; then
+    log "Installing Docker Engine"
+    curl -fsSL https://get.docker.com | sh >/dev/null
+  fi
+  docker compose version >/dev/null 2>&1 || apt-get install -y -qq docker-compose-plugin >/dev/null
+  systemctl enable --now docker >/dev/null 2>&1 || true
+
+  # OpenSearch needs this; see https://opensearch.org/docs/latest/install-and-configure/install-opensearch/docker/
+  echo 'vm.max_map_count=262144' >/etc/sysctl.d/99-enterprise-rag.conf
+  sysctl -q -p /etc/sysctl.d/99-enterprise-rag.conf
+
+  # A little swap keeps a 4 GB host from OOM-killing during a large ingestion.
+  if [ "$(mem_mb)" -lt 7500 ] && [ -z "$(swapon --show 2>/dev/null)" ]; then
+    log "Adding a 2 GB swap file"
+    fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+    grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+    echo 'vm.swappiness=10' >>/etc/sysctl.d/99-enterprise-rag.conf; sysctl -q -p /etc/sysctl.d/99-enterprise-rag.conf
+  fi
+
+  if [ "${RAG_SKIP_FIREWALL:-0}" != "1" ]; then
+    local ssh_port=${SSH_CONNECTION##* }; ssh_port=${ssh_port:-22}
+    ufw allow "${ssh_port}/tcp" >/dev/null
+    [ "$ssh_port" = 22 ] || ufw allow 22/tcp >/dev/null
+    ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw allow 443/udp >/dev/null
+    ufw --force enable >/dev/null
+  fi
+
+  printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
+    >/etc/apt/apt.conf.d/20auto-upgrades
+}
+
+# ── model endpoints ──────────────────────────────────────────────────────────────────────────────────────────────
+# Presets: name|base URL|default chat model|default embedding model
+PRESETS=(
+  "openai|https://api.openai.com/v1|gpt-4o-mini|text-embedding-3-small"
+  "gemini|https://generativelanguage.googleapis.com/v1beta/openai|gemini-2.5-flash|gemini-embedding-001"
+  "mistral|https://api.mistral.ai/v1|mistral-small-latest|mistral-embed"
+)
+preset_field() { local p; for p in "${PRESETS[@]}"; do IFS='|' read -r n u c e <<<"$p"; [ "$n" = "$1" ] && { case $2 in url) echo "$u";; chat) echo "$c";; embed) echo "$e";; esac; return; }; done; }
+
+url_host() { python3 -c 'import sys,urllib.parse as u; p=u.urlsplit(sys.argv[1]); print(p.hostname or "")' "$1"; }
+
+# choose_endpoint KIND (chat|embed): sets EP_URL EP_KEY EP_MODEL EP_SOURCE
+choose_endpoint() {
+  local kind=$1 label src
+  [ "$kind" = chat ] && label="chat (LLM)" || label="embeddings"
+  local pre="RAG_${kind^^}"
+  # Unattended: RAG_CHAT_SOURCE / RAG_CHAT_URL / RAG_CHAT_API_KEY / RAG_CHAT_MODEL (same with RAG_EMBED_*).
+  local v_src="${pre}_SOURCE" v_url="${pre}_URL" v_key="${pre}_API_KEY" v_model="${pre}_MODEL"
+  src="${!v_src:-}"
+  if [ -z "$src" ]; then
+    if [ "$kind" = embed ] && [ -n "${CHAT_URL:-}" ] && tty_ok; then
+      echo; echo "${B}Where does the embedding model run?${N}"
+      echo "  0) Same endpoint as chat ($CHAT_URL)"
+    else
+      echo; echo "${B}Where does the ${label} model run?${N}"
+    fi
+    echo "  1) My own Model host (a GPU VM set up with: ragctl-models install)"
+    echo "  2) Another OpenAI-compatible endpoint (vLLM, TEI, Ollama, LiteLLM, ...)"
+    echo "  3) OpenAI            4) Google Gemini            5) Mistral"
+    ask src "Choose" "$([ "$kind" = embed ] && [ -n "${CHAT_URL:-}" ] && echo 0 || echo 1)"
+  fi
+  case "$src" in
+    0|same) EP_SOURCE=$CHAT_SOURCE; EP_URL=$CHAT_URL; EP_KEY=$CHAT_KEY ;;
+    1|modelhost) EP_SOURCE=modelhost; EP_URL="${!v_url:-}"; EP_KEY="${!v_key:-}"
+       ask EP_URL "Model host endpoint (printed by ragctl-models, e.g. http://10.0.0.5:11435/v1)"
+       ask_secret EP_KEY "Model host API key" ;;
+    2|openai-compatible) EP_SOURCE=openai-compatible; EP_URL="${!v_url:-}"; EP_KEY="${!v_key:-}"
+       ask EP_URL "Base URL including /v1"
+       ask_secret EP_KEY "API key (empty if none)" optional ;;
+    3|openai|4|gemini|5|mistral)
+       case "$src" in 3) src=openai;; 4) src=gemini;; 5) src=mistral;; esac
+       EP_SOURCE=$src; EP_URL=$(preset_field "$src" url); EP_KEY="${!v_key:-}"
+       echo
+       warn "With ${src}, questions and Document text sent for ${label} LEAVE YOUR NETWORK and are processed by ${src}."
+       if [ "$kind" = embed ]; then warn "Every Document is sent in full to ${src} when it is ingested."; fi
+       confirm "Continue with ${src} for ${label}?" || die "cancelled; choose a self-hosted endpoint instead"
+       ask_secret EP_KEY "${src} API key" ;;
+    *) die "unknown choice: $src" ;;
+  esac
+  EP_URL=${EP_URL%/}
+  local def_model=""
+  case "$EP_SOURCE" in
+    openai|gemini|mistral) def_model=$(preset_field "$EP_SOURCE" "$([ "$kind" = chat ] && echo chat || echo embed)") ;;
+    modelhost) [ "$kind" = embed ] && def_model="bge-m3" ;;
+  esac
+  EP_MODEL="${!v_model:-}"
+  ask EP_MODEL "${label^} model name" "$def_model"
+  [ -n "$EP_MODEL" ] || die "a model name is required"
+}
+
+# Embed one string and print the vector length (detects EMBEDDING__DIMENSION).
+probe_embedding_dimension() {
+  local url=$1 key=$2 model=$3
+  local auth=(); [ -n "$key" ] && auth=(-H "Authorization: Bearer $key")
+  curl -fsS --max-time 60 "${auth[@]}" -H 'Content-Type: application/json' \
+    -d "{\"model\": \"$model\", \"input\": [\"dimension probe\"]}" "$url/embeddings" |
+    python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
+}
+
+configure_models() {
+  choose_endpoint chat
+  CHAT_SOURCE=$EP_SOURCE CHAT_URL=$EP_URL CHAT_KEY=$EP_KEY CHAT_MODEL=$EP_MODEL
+  choose_endpoint embed
+  EMBED_URL=$EP_URL EMBED_KEY=$EP_KEY EMBED_MODEL=$EP_MODEL
+
+  log "Detecting the embedding dimension of $EMBED_MODEL"
+  EMBED_DIM="${RAG_EMBED_DIMENSION:-}"
+  if [ -z "$EMBED_DIM" ]; then
+    EMBED_DIM=$(probe_embedding_dimension "$EMBED_URL" "$EMBED_KEY" "$EMBED_MODEL") ||
+      die "could not reach $EMBED_URL/embeddings with model $EMBED_MODEL (check the URL, key, firewall and model name)"
+  fi
+  log "  $EMBED_MODEL produces ${EMBED_DIM}-dimensional vectors"
+
+  env_set LLM__PROVIDER openai-compatible
+  env_set LLM__ENDPOINT "$CHAT_URL"
+  env_set LLM__API_KEY "$CHAT_KEY"
+  env_set LLM__MODEL "$CHAT_MODEL"
+  env_set EMBEDDING__PROVIDER openai-compatible
+  env_set EMBEDDING__ENDPOINT "$EMBED_URL"
+  env_set EMBEDDING__API_KEY "$EMBED_KEY"
+  env_set EMBEDDING__MODEL "$EMBED_MODEL"
+  env_set EMBEDDING__DIMENSION "$EMBED_DIM"
+  # Admins may add per-Application chat endpoints only on these hosts (ragctl config set ... to widen).
+  local hosts; hosts=$(printf '%s\n%s\n' "$(url_host "$CHAT_URL")" "$(url_host "$EMBED_URL")" | sort -u | paste -sd, -)
+  env_set LLM__ALLOWED_ENDPOINT_HOSTS "$hosts"
+}
+
+check_endpoints() {
+  log "Checking the model endpoints"
+  api_py -m src.cli.check_endpoints
+}
+
+# ── identity provider ────────────────────────────────────────────────────────────────────────────────────────────
+configure_idp() {
+  local url; url=$(env_get RAG_PUBLIC_URL)
+  RAG_IDP="${RAG_IDP:-}"
+  if [ -z "$RAG_IDP" ]; then
+    echo; echo "${B}Who signs users in?${N}"
+    echo "  1) Bundled Keycloak (recommended if you have no identity provider; ~450 MB RAM)"
+    echo "  2) My company's identity provider (Entra ID, Okta, Google, Keycloak, ... via OpenID Connect)"
+    ask RAG_IDP "Choose" 1
+  fi
+  case "$RAG_IDP" in
+    1|keycloak)
+      RAG_IDP=keycloak
+      env_set RAG_IDP keycloak
+      env_set KEYCLOAK_ADMIN_USER kcadmin
+      # Keycloak reads these only on its first start, so never regenerate them.
+      [ -n "$(env_get KEYCLOAK_ADMIN_PASSWORD)" ] || env_set KEYCLOAK_ADMIN_PASSWORD "$(secret 16)"
+      [ -n "$(env_get RAG_FIRST_ADMIN_USER)" ] || env_set RAG_FIRST_ADMIN_USER "${RAG_FIRST_ADMIN_USER:-admin}"
+      [ -n "$(env_get RAG_FIRST_ADMIN_PASSWORD)" ] || env_set RAG_FIRST_ADMIN_PASSWORD "$(secret 8)-Rag1"
+      [ -n "$(env_get RAG_FIRST_ADMIN_EMAIL)" ] || env_set RAG_FIRST_ADMIN_EMAIL "${RAG_FIRST_ADMIN_EMAIL:-${RAG_ACME_EMAIL:-admin@rag.local}}"
+      env_set AUTH__ISSUER "$url/idp/realms/rag"
+      env_set AUTH__JWKS_URL "http://keycloak:8080/idp/realms/rag/protocol/openid-connect/certs"
+      env_set AUTH__AUDIENCE rag-api
+      env_set AUTH__ROLES_CLAIM roles
+      env_set AUTH__GROUPS_CLAIM groups
+      env_set AUTH__ADMIN_ROLES rag-admin
+      env_set AUTH__QUERY_ROLES rag-user
+      env_set AUTH__AUDITOR_ROLES rag-auditor
+      env_set RAG_PUBLIC_OIDC_ISSUER "$url/idp/realms/rag"
+      env_set RAG_PUBLIC_OIDC_CLIENT_ID rag-ui
+      add_profile keycloak ;;
+    2|external)
+      RAG_IDP=external
+      env_set RAG_IDP external
+      local issuer="${RAG_OIDC_ISSUER:-}" client="${RAG_OIDC_CLIENT_ID:-}" aud="${RAG_OIDC_AUDIENCE:-}"
+      local roles="${RAG_OIDC_ROLES_CLAIM:-}" groups="${RAG_OIDC_GROUPS_CLAIM:-}" admin="${RAG_OIDC_ADMIN_ROLE:-}" user="${RAG_OIDC_USER_ROLE:-}"
+      echo "Register a public (SPA) client with PKCE; redirect URI: $url/auth/callback ; post-logout: $url/"
+      ask issuer "Issuer URL"
+      ask client "Client ID of the UI"
+      ask aud "Audience the access tokens carry (often the client ID or an API ID)" "$client"
+      ask roles "Claim holding roles" roles
+      ask groups "Claim holding groups" groups
+      ask admin "Role (or group) value for Admins" rag-admin
+      ask user "Role (or group) value for End users" rag-user
+      local jwks
+      jwks=$(curl -fsS --max-time 20 "${issuer%/}/.well-known/openid-configuration" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["jwks_uri"])') ||
+        die "could not read ${issuer%/}/.well-known/openid-configuration"
+      env_set AUTH__ISSUER "$issuer"; env_set AUTH__JWKS_URL "$jwks"; env_set AUTH__AUDIENCE "$aud"
+      env_set AUTH__ROLES_CLAIM "$roles"; env_set AUTH__GROUPS_CLAIM "$groups"
+      env_set AUTH__ADMIN_ROLES "$admin"; env_set AUTH__QUERY_ROLES "$user"
+      env_set RAG_PUBLIC_OIDC_ISSUER "$issuer"; env_set RAG_PUBLIC_OIDC_CLIENT_ID "$client" ;;
+    *) die "unknown choice: $RAG_IDP" ;;
+  esac
+  env_set AUTH__MODE jwt
+  env_set RAG_PUBLIC_AUTH_MODE oidc
+  env_set API_KEYS__ENFORCE true
+}
+
+profiles() { env_get COMPOSE_PROFILES; }
+add_profile() {
+  local p; p=$(profiles)
+  case ",$p," in *",$1,"*) ;; *) env_set COMPOSE_PROFILES "${p:+$p,}$1" ;; esac
+}
+remove_profile() {
+  local p; p=$(profiles | tr ',' '\n' | grep -vx "$1" | paste -sd, -)
+  env_set COMPOSE_PROFILES "$p"
+}
+
+# ── release bundle ───────────────────────────────────────────────────────────────────────────────────────────────
+latest_version() {
+  curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])'
+}
+
+# Replace the deployment files (compose.yml, Caddyfile, ...) with those of release $1. .env is never touched.
+fetch_bundle() {
+  local ver=$1 tmp; tmp=$(mktemp -d)
+  log "Downloading deployment files for $ver"
+  curl -fsSL "https://github.com/$REPO/releases/download/$ver/enterprise-rag-deploy.tar.gz" -o "$tmp/b.tgz" ||
+    die "release $ver has no enterprise-rag-deploy.tar.gz"
+  tar -xzf "$tmp/b.tgz" -C "$tmp"
+  install_files "$tmp/enterprise-rag-deploy"
+  rm -rf "$tmp"
+}
+
+install_files() {
+  local src=$1
+  mkdir -p "$RAG_HOME"
+  cp "$src/compose.yml" "$src/Caddyfile" "$RAG_HOME/"
+  rm -rf "$RAG_HOME/keycloak" "$RAG_HOME/postgres-init" "$RAG_HOME/telemetry" "$RAG_HOME/model-host"
+  cp -R "$src/keycloak" "$src/postgres-init" "$RAG_HOME/"
+  # A release bundle carries telemetry/ inside; a source checkout keeps it next to deploy/.
+  if [ -d "$src/telemetry" ]; then cp -R "$src/telemetry" "$RAG_HOME/"; elif [ -d "$src/../telemetry" ]; then cp -R "$src/../telemetry" "$RAG_HOME/"; fi
+  [ -d "$src/model-host" ] && cp -R "$src/model-host" "$RAG_HOME/"
+  install -m 755 "$src/ragctl" "$RAG_HOME/ragctl"
+  ln -sf "$RAG_HOME/ragctl" /usr/local/bin/ragctl
+  if [ -f "$src/model-host/ragctl-models" ]; then ln -sf "$RAG_HOME/model-host/ragctl-models" /usr/local/bin/ragctl-models; fi
+}
+
+# ── lifecycle ────────────────────────────────────────────────────────────────────────────────────────────────────
+wait_healthy() {
+  local svc=$1 timeout=${2:-600} cid state t=0
+  log "Waiting for $svc to become healthy"
+  while [ $t -lt "$timeout" ]; do
+    cid=$(dc ps -q "$svc" 2>/dev/null || true)
+    if [ -n "$cid" ]; then
+      state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")
+      case $state in healthy|running) return 0 ;; unhealthy) dc logs --tail 40 "$svc"; warn "$svc is unhealthy"; return 1 ;; esac
+    fi
+    sleep 5; t=$((t + 5))
+  done
+  dc logs --tail 60 "$svc"; warn "$svc did not become healthy within ${timeout}s"; return 1
+}
+
+public_check() {
+  local url host
+  url=$(env_get RAG_PUBLIC_URL); host=$(url_host "$url")
+  if curl -fsSk --max-time 20 --resolve "$host:443:127.0.0.1" "$url/api/v1/health" >/dev/null; then
+    log "The platform answers at $url"
+  else
+    warn "$url/api/v1/health did not answer through Caddy yet (DNS or certificate issuance may still be in progress)"
+  fi
+}
+
+install_cron() {
+  cat >/etc/cron.d/enterprise-rag <<EOF
+# Daily encrypted backup of Enterprise Local RAG (keeps ${RAG_BACKUP_KEEP:-7}).
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 2 * * * root /usr/local/bin/ragctl backup --keep ${RAG_BACKUP_KEEP:-7} >>/var/log/enterprise-rag-backup.log 2>&1
+EOF
+}
+
+cmd_install() {
+  need_root install
+  local force=0
+  for a in "$@"; do case $a in --force) force=1 ;; --yes|-y) RAG_YES=1 ;; --unattended) NONINTERACTIVE=1 ;; esac; done
+  if installed && [ $force = 0 ]; then die "already installed in $RAG_HOME (use: ragctl status / ragctl upgrade; or install --force)"; fi
+  check_host
+  prepare_host
+
+  [ -f "$RAG_HOME/compose.yml" ] || die "deployment files missing in $RAG_HOME (run the installer: install.sh)"
+  touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
+
+  echo; echo "${B}Enterprise Local RAG — installation${N}"
+  local default_ip; default_ip=$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')
+  RAG_ADDRESS="${RAG_DOMAIN:-${RAG_ADDRESS:-}}"
+  ask RAG_ADDRESS "Domain name pointing at this VM (or leave the IP for a self-signed certificate)" "$default_ip"
+  if [[ "$RAG_ADDRESS" =~ ^[0-9.]+$ ]] || [[ "$RAG_ADDRESS" == *:* ]]; then
+    env_set RAG_SITE_ADDRESS "$RAG_ADDRESS"; env_set RAG_TLS internal
+    warn "No domain: browsers will warn about the self-signed certificate once. Use a domain for a trusted one."
+  else
+    ask RAG_ACME_EMAIL "E-mail for Let's Encrypt certificate notices" "admin@$RAG_ADDRESS"
+    env_set RAG_SITE_ADDRESS "$RAG_ADDRESS"; env_set RAG_TLS "$RAG_ACME_EMAIL"
+  fi
+  env_set RAG_PUBLIC_URL "https://$RAG_ADDRESS"
+
+  if [ -z "$(env_get RAG_VERSION)" ]; then
+    local ver; ver="${RAG_VERSION:-$(cat "$RAG_HOME/VERSION" 2>/dev/null || true)}"
+    [ -n "$ver" ] || die "no version known; run the installer (install.sh), which records it in $RAG_HOME/VERSION"
+    env_set RAG_VERSION "$ver"
+  fi
+  [ -n "$(env_get RAG_IMAGE_REGISTRY)" ] || env_set RAG_IMAGE_REGISTRY "${RAG_IMAGE_REGISTRY:-ghcr.io/0792211827}"
+  [ -n "$(env_get POSTGRES_PASSWORD)" ] || env_set POSTGRES_PASSWORD "$(secret)"
+  [ -n "$(env_get REDIS_PASSWORD)" ] || env_set REDIS_PASSWORD "$(secret)"
+  [ -f "$KEY_FILE" ] || { secret 32 >"$KEY_FILE"; chmod 600 "$KEY_FILE"; }
+  env_set ENVIRONMENT production
+  env_set DEBUG false
+
+  # Sizing: 4 GB hosts parse one Document at a time; bigger hosts get more headroom.
+  if [ "$(mem_mb)" -ge 7500 ]; then
+    env_set INGESTION__CONCURRENCY 2; env_set RAG_MEM_API 3072m
+    env_set RAG_OPENSEARCH_HEAP 1g; env_set RAG_MEM_OPENSEARCH 2048m
+  else
+    env_set INGESTION__CONCURRENCY 1
+  fi
+
+  configure_idp
+  configure_models
+
+  RAG_TELEMETRY="${RAG_TELEMETRY:-}"; RAG_CONNECTOR="${RAG_CONNECTOR:-}"
+  ask RAG_TELEMETRY "Enable Telemetry dashboards (Grafana, +~500 MB RAM)? (y/n)" n
+  ask RAG_CONNECTOR "Enable the Connector (sync folders/S3 into Knowledge Bases)? (y/n)" n
+  [[ "$RAG_TELEMETRY" =~ ^[Yy] ]] && enable_feature telemetry nostart
+  [[ "$RAG_CONNECTOR" =~ ^[Yy] ]] && enable_feature connector nostart
+
+  if [ "$(env_get RAG_IMAGE_REGISTRY)" = local ]; then build_images; else log "Pulling images"; dc pull -q; fi
+
+  if ! check_endpoints; then
+    die "a model endpoint check failed; fix it and re-run: sudo ragctl install --force  (or: ragctl models set-chat / set-embeddings)"
+  fi
+
+  log "Downloading the PDF parser models (one time, ~1 GB)"
+  api_py -m src.cli.warmup
+
+  log "Starting the platform"
+  dc up -d --remove-orphans
+  wait_healthy api 900 || die "the API did not start; see the log above (ragctl logs api)"
+  public_check
+  install_cron
+  write_credentials
+  echo
+  echo "${G}${B}Installed.${N} Open ${B}$(env_get RAG_PUBLIC_URL)${N}"
+  echo "Credentials and the backup key are in ${B}$CREDS_FILE${N} (root only). Copy the backup key somewhere safe:"
+  echo "without it, backups cannot be restored on another machine."
+  [ "$(env_get RAG_IDP)" = keycloak ] && echo "First sign-in: user ${B}$(env_get RAG_FIRST_ADMIN_USER)${N}, password ${B}$(env_get RAG_FIRST_ADMIN_PASSWORD)${N} (you must change it)."
+  echo "Daily backups run at 02:30 into $BACKUP_DIR.  Run ${B}ragctl status${N} any time."
+}
+
+write_credentials() {
+  local url; url=$(env_get RAG_PUBLIC_URL)
+  {
+    echo "Enterprise Local RAG — $(date -u +%FT%TZ)"
+    echo "URL:                    $url"
+    if [ "$(env_get RAG_IDP)" = keycloak ]; then
+      echo "First Admin:            $(env_get RAG_FIRST_ADMIN_USER) / $(env_get RAG_FIRST_ADMIN_PASSWORD)  (temporary; changed at first sign-in)"
+      echo "Keycloak admin console: $url/idp/admin/  user $(env_get KEYCLOAK_ADMIN_USER) / $(env_get KEYCLOAK_ADMIN_PASSWORD)"
+      echo "  Add people in realm 'rag': group rag-admins = Admins, rag-users = End users, rag-auditors = auditors."
+    fi
+    [ -n "$(env_get GRAFANA_ADMIN_PASSWORD)" ] && echo "Grafana:                $url/grafana/  admin / $(env_get GRAFANA_ADMIN_PASSWORD)"
+    echo "Backup key:             $(cat "$KEY_FILE")"
+  } >"$CREDS_FILE"
+  chmod 600 "$CREDS_FILE"
+}
+
+build_images() {
+  local src="$RAG_HOME/src" ver; ver=$(env_get RAG_VERSION)
+  [ -d "$src/backend" ] || die "RAG_IMAGE_REGISTRY=local needs the source checkout in $src"
+  log "Building images from source ($ver); this takes a while"
+  docker build -q -t "local/enterprise-local-rag-api:$ver" --build-arg VERSION="$ver" "$src/backend" >/dev/null
+  docker build -q -t "local/enterprise-local-rag-frontend:$ver" "$src/frontend" >/dev/null
+}
+
+cmd_status() {
+  need_installed
+  echo "${B}Version${N} $(env_get RAG_VERSION)   ${B}URL${N} $(env_get RAG_PUBLIC_URL)   ${B}Profiles${N} $(profiles)"
+  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  echo; echo "${B}Health${N}"
+  dc exec -T api python - <<'PY' || warn "API not reachable"
+import json, urllib.request
+h = json.load(urllib.request.urlopen("http://localhost:8000/api/v1/health", timeout=15))
+print(f"  overall: {h.get('status')}")
+for name, s in (h.get("services") or {}).items():
+    print(f"  {name:<16} {s.get('status')}: {(s.get('message') or '')[:110]}")
+PY
+  echo; echo "${B}Model endpoints${N}"
+  dc exec -T api python -m src.cli.check_endpoints | sed 's/^/  /' || true
+  echo; echo "${B}Disk${N}  $(df -h / | awk 'NR==2 {print $4" free of "$2}')"
+  local last; last=$(ls -1t "$BACKUP_DIR"/*.tar.gz.enc 2>/dev/null | head -n1 || true)
+  echo "${B}Last backup${N}  ${last:-none yet}"
+}
+
+cmd_upgrade() {
+  need_root upgrade; need_installed
+  local target="" ; while [ $# -gt 0 ]; do case $1 in --to) target=$2; shift ;; --yes|-y) RAG_YES=1 ;; esac; shift; done
+  local current; current=$(env_get RAG_VERSION)
+  if [ "$(env_get RAG_IMAGE_REGISTRY)" = local ]; then
+    # Built from source: move the checkout to the given ref (default: the latest commit on its branch).
+    local src="$RAG_HOME/src"
+    git -C "$src" fetch -q --tags origin
+    if [ -n "$target" ]; then git -C "$src" checkout -q "$target"; else git -C "$src" pull -q --ff-only; fi
+    target="source-$(git -C "$src" rev-parse --short HEAD)"
+    [ "$target" != "$current" ] || { log "Already on $current"; return; }
+    log "Upgrading $current -> $target"
+    cmd_backup --keep "${RAG_BACKUP_KEEP:-7}"
+    install_files "$src/deploy"
+    echo "$target" >"$RAG_HOME/VERSION"; env_set RAG_VERSION "$target"
+    build_images
+  else
+    [ -n "$target" ] || target=$(latest_version) || die "could not look up the latest release"
+    if [ "$target" = "$current" ]; then log "Already on $current"; return; fi
+    log "Upgrading $current -> $target"
+    cmd_backup --keep "${RAG_BACKUP_KEEP:-7}"
+    fetch_bundle "$target"
+    echo "$target" >"$RAG_HOME/VERSION"
+    env_set RAG_VERSION "$target"
+    dc pull -q
+  fi
+  dc up -d --remove-orphans
+  if ! wait_healthy api 900; then
+    warn "upgrade did not come up healthy. Roll back with: ragctl restore $(ls -1t "$BACKUP_DIR"/*.enc | head -n1)"
+    exit 1
+  fi
+  public_check
+  log "Now on $target"
+}
+
+# ── backup / restore ─────────────────────────────────────────────────────────────────────────────────────────────
+vol() { echo "${PROJECT}_$1"; }
+# tar a named volume to stdout / restore it from stdin, using an image already on the host.
+vol_tar()   { docker run --rm -v "$(vol "$1")":/v:ro --entrypoint tar redis:7.4-alpine -C /v -cf - .; }
+vol_untar() { docker run --rm -i -v "$(vol "$1")":/v --entrypoint sh redis:7.4-alpine -c 'rm -rf /v/..?* /v/.[!.]* /v/* ; tar -C /v -xf -'; }
+
+os_api() { dc exec -T opensearch curl -fsS -H 'Content-Type: application/json' -X "$1" "http://localhost:9200$2" ${3:+-d "$3"}; }
+
+cmd_backup() {
+  need_root backup; need_installed
+  local keep=7; while [ $# -gt 0 ]; do case $1 in --keep) keep=$2; shift ;; esac; shift; done
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  local name; name="enterprise-rag-$(date +%Y%m%d-%H%M%S)"
+  local work="$BACKUP_DIR/.work/$name"; rm -rf "$BACKUP_DIR/.work"; mkdir -p "$work"
+  log "Backing up to $BACKUP_DIR/$name.tar.gz.enc"
+
+  dc exec -T postgres pg_dump -U rag_user -Fc rag_db >"$work/rag_db.dump"
+  if [ "$(dc exec -T postgres psql -U rag_user -d postgres -tAc "select 1 from pg_database where datname='keycloak'")" = 1 ]; then
+    dc exec -T postgres pg_dump -U rag_user -Fc keycloak >"$work/keycloak.dump"
+  fi
+
+  # OpenSearch: one fresh snapshot (no re-embedding needed on restore).
+  os_api PUT /_snapshot/rag-backup '{"type":"fs","settings":{"location":"/usr/share/opensearch/snapshots"}}' >/dev/null
+  local old; for old in $(os_api GET '/_cat/snapshots/rag-backup?h=id' | tr -d '\r'); do os_api DELETE "/_snapshot/rag-backup/$old" >/dev/null; done
+  os_api PUT "/_snapshot/rag-backup/$name?wait_for_completion=true" '{"indices":"*,-.*","include_global_state":false}' >/dev/null
+  vol_tar opensearch_snapshots >"$work/opensearch-snapshot.tar"
+  vol_tar rag_uploads >"$work/uploads.tar"
+  cp "$ENV_FILE" "$work/env"
+  env_get RAG_VERSION >"$work/VERSION"
+
+  tar -C "$BACKUP_DIR/.work" -czf - "$name" |
+    openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$KEY_FILE" -out "$BACKUP_DIR/$name.tar.gz.enc"
+  rm -rf "$BACKUP_DIR/.work"
+  chmod 600 "$BACKUP_DIR/$name.tar.gz.enc"
+  ls -1t "$BACKUP_DIR"/enterprise-rag-*.tar.gz.enc | tail -n +"$((keep + 1))" | xargs -r rm -f
+  log "Backup done ($(du -h "$BACKUP_DIR/$name.tar.gz.enc" | cut -f1)); keeping the newest $keep"
+
+  local bucket; bucket=$(env_get RAG_BACKUP_S3_BUCKET)
+  if [ -n "$bucket" ]; then
+    log "Copying off-site to s3:$bucket"
+    docker run --rm -v "$BACKUP_DIR":/b:ro \
+      -e RCLONE_CONFIG_OFFSITE_TYPE=s3 -e RCLONE_CONFIG_OFFSITE_PROVIDER=Other \
+      -e RCLONE_CONFIG_OFFSITE_ENDPOINT="$(env_get RAG_BACKUP_S3_ENDPOINT)" \
+      -e RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID="$(env_get RAG_BACKUP_S3_ACCESS_KEY)" \
+      -e RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY="$(env_get RAG_BACKUP_S3_SECRET_KEY)" \
+      rclone/rclone:1.68 copy "/b/$name.tar.gz.enc" "offsite:$bucket/" || warn "off-site copy failed; the local backup is fine"
+  fi
+}
+
+cmd_restore() {
+  need_root restore; need_installed
+  local file=${1:-}; shift || true
+  for a in "$@"; do case $a in --yes|-y) RAG_YES=1 ;; esac; done
+  [ -f "$file" ] || die "usage: ragctl restore <backup.tar.gz.enc>"
+  warn "This REPLACES all Documents, Knowledge Bases, Applications, users and settings with the backup's."
+  confirm "Restore $file?" || die "cancelled"
+
+  local work; work=$(mktemp -d)
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$KEY_FILE" -in "$file" | tar -C "$work" -xzf - ||
+    die "cannot decrypt: is $KEY_FILE the key this backup was made with?"
+  local dir; dir=$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -n1)
+
+  local pg_pw; pg_pw=$(env_get POSTGRES_PASSWORD)
+  local ver; ver=$(cat "$dir/VERSION")
+  # The backup's settings come back, but this host's database password stays (it is baked into the volume).
+  cp "$ENV_FILE" "$ENV_FILE.before-restore"
+  cp "$dir/env" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  env_set POSTGRES_PASSWORD "$pg_pw"
+  if [ "$ver" != "$(cat "$RAG_HOME/VERSION" 2>/dev/null || true)" ] && [ "$(env_get RAG_IMAGE_REGISTRY)" != local ]; then
+    fetch_bundle "$ver"; echo "$ver" >"$RAG_HOME/VERSION"
+  fi
+
+  log "Stopping the application"
+  dc --profile '*' stop >/dev/null 2>&1 || true
+  dc up -d postgres opensearch redis
+  wait_healthy postgres 300 || die "postgres did not start"; wait_healthy opensearch 600 || die "opensearch did not start"
+
+  log "Restoring the database"
+  local db
+  for db in rag_db keycloak; do
+    [ -f "$dir/$db.dump" ] || continue
+    dc exec -T postgres psql -U rag_user -d postgres -qc "DROP DATABASE IF EXISTS $db WITH (FORCE)"
+    dc exec -T postgres psql -U rag_user -d postgres -qc "CREATE DATABASE $db OWNER rag_user"
+    dc exec -T postgres pg_restore -U rag_user -d "$db" --no-owner --role=rag_user <"$dir/$db.dump" ||
+      warn "pg_restore reported problems for $db (often harmless); check the application after the restore"
+  done
+
+  log "Restoring the search index"
+  os_api DELETE '/_all' >/dev/null 2>&1 || os_api DELETE '/*,-.*' >/dev/null 2>&1 || true
+  vol_untar opensearch_snapshots <"$dir/opensearch-snapshot.tar"
+  os_api PUT /_snapshot/rag-backup '{"type":"fs","settings":{"location":"/usr/share/opensearch/snapshots"}}' >/dev/null
+  local snap; snap=$(os_api GET '/_cat/snapshots/rag-backup?h=id' | tr -d '\r' | tail -n1)
+  os_api POST "/_snapshot/rag-backup/$snap/_restore?wait_for_completion=true" \
+    '{"indices":"*,-.*","include_global_state":false,"include_aliases":true}' >/dev/null
+
+  log "Restoring uploaded files"
+  vol_untar rag_uploads <"$dir/uploads.tar"
+  rm -rf "$work"
+
+  dc up -d --remove-orphans
+  wait_healthy api 900 || die "the API did not start after the restore (ragctl logs api)"
+  public_check
+  log "Restored $(basename "$file") (version $ver). Previous settings saved as $ENV_FILE.before-restore"
+  local url; url=$(env_get RAG_PUBLIC_URL)
+  [ "$(url_host "$url")" = "$(hostname -I | awk '{print $1}')" ] || [ -z "$url" ] ||
+    echo "If this host's address differs from $url: ragctl config set RAG_SITE_ADDRESS <new> (and RAG_PUBLIC_URL)."
+}
+
+# ── models ───────────────────────────────────────────────────────────────────────────────────────────────────────
+cmd_models() {
+  need_installed
+  local sub=${1:-show}; shift || true
+  case $sub in
+    show)
+      echo "Chat:       $(env_get LLM__MODEL) @ $(env_get LLM__ENDPOINT)"
+      echo "Embeddings: $(env_get EMBEDDING__MODEL) @ $(env_get EMBEDDING__ENDPOINT) ($(env_get EMBEDDING__DIMENSION) dimensions)"
+      echo "Allowed endpoint hosts for Applications: $(env_get LLM__ALLOWED_ENDPOINT_HOSTS)" ;;
+    check) dc exec -T api python -m src.cli.check_endpoints ;;
+    set-chat)
+      need_root models
+      choose_endpoint chat
+      env_set LLM__ENDPOINT "$EP_URL"; env_set LLM__API_KEY "$EP_KEY"; env_set LLM__MODEL "$EP_MODEL"
+      local hosts; hosts=$(printf '%s\n' "$(env_get LLM__ALLOWED_ENDPOINT_HOSTS | tr ',' '\n')" "$(url_host "$EP_URL")" | grep . | sort -u | paste -sd, -)
+      env_set LLM__ALLOWED_ENDPOINT_HOSTS "$hosts"
+      dc up -d api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
+      dc exec -T api python -m src.cli.check_endpoints ;;
+    set-embeddings)
+      need_root models
+      warn "Changing the embedding model means EVERY Document is embedded again (re-index)."
+      warn "Until that finishes, search falls back to keyword matching and new uploads are refused."
+      confirm "Continue?" || die "cancelled"
+      CHAT_URL=$(env_get LLM__ENDPOINT) CHAT_KEY=$(env_get LLM__API_KEY) CHAT_SOURCE=current
+      choose_endpoint embed
+      local dim; dim=$(probe_embedding_dimension "$EP_URL" "$EP_KEY" "$EP_MODEL") || die "could not reach $EP_URL/embeddings"
+      env_set EMBEDDING__ENDPOINT "$EP_URL"; env_set EMBEDDING__API_KEY "$EP_KEY"
+      env_set EMBEDDING__MODEL "$EP_MODEL"; env_set EMBEDDING__DIMENSION "$dim"
+      dc up -d api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
+      cmd_models reindex ;;
+    reindex)
+      log "Re-embedding every Document with $(env_get EMBEDDING__MODEL); safe to re-run if interrupted"
+      dc stop connector >/dev/null 2>&1 || true
+      dc exec -T api python -m src.cli.reindex --re-embed
+      dc restart api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
+      [[ ",$(profiles)," == *",connector,"* ]] && dc up -d connector
+      log "Re-index finished" ;;
+    *) die "usage: ragctl models show|check|set-chat|set-embeddings|reindex" ;;
+  esac
+}
+
+# ── optional features ────────────────────────────────────────────────────────────────────────────────────────────
+enable_feature() {
+  case $1 in
+    telemetry)
+      [ -n "$(env_get GRAFANA_ADMIN_PASSWORD)" ] || env_set GRAFANA_ADMIN_PASSWORD "$(secret 12)"
+      env_set OTEL__ENABLED true ;;
+    connector)
+      local dir; dir=$(env_get CONNECTOR_MOUNT_DIR); dir=${dir:-/srv/enterprise-rag/sources}
+      env_set CONNECTOR_MOUNT_DIR "$dir"; mkdir -p "$dir" ;;
+    *) die "usage: ragctl enable connector|telemetry" ;;
+  esac
+  add_profile "$1"
+  if [ "${2:-}" != nostart ]; then dc up -d; write_credentials; log "$1 enabled"; fi
+}
+
+cmd_enable()  { need_root enable; need_installed; enable_feature "${1:-}"; }
+cmd_disable() {
+  need_root disable; need_installed
+  case ${1:-} in
+    telemetry) env_set OTEL__ENABLED false; dc stop otel-collector prometheus tempo grafana; dc rm -f otel-collector prometheus tempo grafana ;;
+    connector) dc stop connector; dc rm -f connector ;;
+    *) die "usage: ragctl disable connector|telemetry" ;;
+  esac
+  remove_profile "$1"; dc up -d api; log "$1 disabled"
+}
+
+cmd_config() {
+  need_installed
+  case ${1:-} in
+    get) env_get "${2:?key}" ;;
+    set) need_root config; env_set "${2:?key}" "${3?value}"; dc up -d; log "applied" ;;
+    edit) need_root config; "${EDITOR:-nano}" "$ENV_FILE"; dc up -d; log "applied" ;;
+    *) die "usage: ragctl config get KEY | set KEY VALUE | edit" ;;
+  esac
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  local purge=0; for a in "$@"; do case $a in --purge) purge=1 ;; --yes|-y) RAG_YES=1 ;; esac; done
+  if [ $purge = 1 ]; then
+    warn "--purge deletes ALL data (documents, database, index). Backups in $BACKUP_DIR are kept."
+    confirm "Really delete everything?" || die "cancelled"
+    dc --profile '*' down -v --remove-orphans || true
+    rm -rf "$RAG_HOME"
+  else
+    confirm "Stop and remove the containers (data is kept)?" || die "cancelled"
+    dc --profile '*' down --remove-orphans || true
+  fi
+  rm -f /etc/cron.d/enterprise-rag /usr/local/bin/ragctl
+  log "Uninstalled${purge:+ }$([ $purge = 1 ] && echo '(data deleted)' || echo "(data kept; reinstall with install.sh)")"
+}
+
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    install) cmd_install "$@" ;;
+    status) cmd_status ;;
+    logs) need_installed; dc logs -f --tail 200 "$@" ;;
+    upgrade) cmd_upgrade "$@" ;;
+    backup) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
+    models) cmd_models "$@" ;;
+    enable) cmd_enable "$@" ;;
+    disable) cmd_disable "$@" ;;
+    config) cmd_config "$@" ;;
+    restart) need_installed; dc restart "$@" ;;
+    stop) need_installed; dc stop "$@" ;;
+    start) need_installed; dc up -d "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version) env_get RAG_VERSION ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"

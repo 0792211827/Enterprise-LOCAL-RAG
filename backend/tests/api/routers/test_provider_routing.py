@@ -102,7 +102,7 @@ class TestHealth:
             )
         )
         body = (await client.get("/api/v1/health")).json()
-        assert body["services"]["ollama"]["status"] != "healthy"
+        assert "ollama" not in body["services"]
         assert body["services"]["llm"]["status"] == "healthy"
         assert body["status"] == "ok"
 

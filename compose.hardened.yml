@@ -18,8 +18,10 @@
 #   RAG_API_PORT           host port for the API          (default 8000)
 #   RAG_FRONTEND_PORT      host port for the admin UI     (default 3001)
 #   GRAFANA_PORT           host port for Grafana          (default 3002; telemetry profile only)
-# The admin UI calls the API from the browser at NEXT_PUBLIC_API_URL, which is
-# baked in at build time -- set it to the URL your proxy serves the API on.
+# The admin UI calls the API from the browser at RAG_PUBLIC_API_URL, read when the
+# frontend container starts -- set it to the URL your proxy serves the API on, or
+# leave it empty when the proxy serves the UI and the API on one origin.
+# For a production server, prefer the packaged deployment: docs/deployment/production.md
 
 services:
   api:

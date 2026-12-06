@@ -1,0 +1,48 @@
+# Model host: serves chat and embedding models to Enterprise Local RAG app VMs (docs/adr/0007).
+# Managed by ragctl-models; GPU access is added by compose.gpu.yml when an NVIDIA GPU is present.
+name: rag-models
+
+services:
+  ollama:
+    image: ollama/ollama:${OLLAMA_VERSION:-0.40.21}
+    restart: unless-stopped
+    # Loopback only: the gateway below is the single way in, and it requires the API key.
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-8192}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-24h}
+      # Chat + embedding model stay resident together.
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-2}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-4}
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Bearer-key gateway. Host networking so the host firewall (ufw) applies; Docker-published ports bypass it.
+  gateway:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      MODEL_API_KEY: ${MODEL_API_KEY:?}
+      MODEL_SITE: ${MODEL_SITE:-:11435}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - gateway_data:/data
+    depends_on:
+      ollama:
+        condition: service_healthy
+    logging: *logging
+
+volumes:
+  ollama_models:
+  gateway_data:

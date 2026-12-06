@@ -59,7 +59,13 @@ class HuggingFaceEmbeddingProvider(EmbeddingProvider):
         with self._model_lock:
             # Re-check: another thread may have loaded it while we waited.
             if self._model is None:
-                from sentence_transformers import SentenceTransformer
+                try:
+                    from sentence_transformers import SentenceTransformer
+                except ImportError as exc:
+                    raise ImportError(
+                        "sentence-transformers is not installed; install the 'local-embeddings' extra or use "
+                        "EMBEDDING__PROVIDER=openai_compatible/ollama"
+                    ) from exc
 
                 logger.info(f"Loading local embedding model '{self.model_name}' (device={self._device or 'auto'})")
                 model = SentenceTransformer(self.model_name, device=self._device)

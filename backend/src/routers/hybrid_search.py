@@ -93,7 +93,8 @@ async def _search(request, opensearch_client, embeddings_service, scope, reranke
             hits=hits,
             size=request.size,
             **{"from": request.from_},
-            search_mode="hybrid" if (request.use_hybrid and query_embedding) else "bm25",
+            # retrieve() drops to keywords while the index holds another embedding model's vectors.
+            search_mode="hybrid" if result.mode == "hybrid" else "bm25",
         )
 
         logger.info(f"Search completed: {search_response.total} results returned")

@@ -458,3 +458,26 @@ class TestTelemetryCollaborators:
 
         assert get_telemetry(built) == "the one the lifespan built"
         assert get_telemetry(bare) is NOOP_TELEMETRY
+
+
+class TestEmbeddingIndexGuardCollaborators:
+    """The startup guard drives the index client through methods a MagicMock would accept under any name."""
+
+    def test_the_guard_calls_exist_on_the_real_client(self):
+        import inspect
+
+        from src.services.opensearch.client import OpenSearchClient
+
+        assert list(inspect.signature(OpenSearchClient.get_index_embedding_identity).parameters) == ["self"]
+        assert list(inspect.signature(OpenSearchClient.chunk_embedding_models).parameters)[:1] == ["self"]
+        assert list(inspect.signature(OpenSearchClient.record_embedding_identity).parameters)[1:] == [
+            "model", "dimension", "provider"
+        ]
+        assert OpenSearchClient.vector_search_enabled is True
+
+    def test_the_reindex_command_passes_the_configured_model(self):
+        import inspect
+
+        from src.services.opensearch.reindex import run_reindex
+
+        assert {"embedding_model", "embedding_provider"} <= set(inspect.signature(run_reindex).parameters)

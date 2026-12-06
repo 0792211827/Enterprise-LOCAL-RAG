@@ -31,7 +31,7 @@ Every answer path uses `LLM__PROVIDER`, including the agentic graph:
 | Provider "test" button for an Ollama-type provider | Ollama |
 | Per-application provider/endpoint fields | **Ignored.** Only the application's *model name* is used (planned: roadmap Phase 5) |
 
-Ollama is still needed when **embeddings** use it (`EMBEDDING__PROVIDER=ollama`), for an Ollama-type provider row, or for an Ollama VLM. `GET /api/v1/health` reports it either way, but marks the service degraded for a missing Ollama only when the LLM or the embeddings are configured to use it.
+Ollama is still needed when **embeddings** use it (`EMBEDDING__PROVIDER=ollama`), for an Ollama-type provider row, or for an Ollama VLM. `GET /api/v1/health` checks it, and marks the service degraded when it is missing, only when the LLM or the embeddings are configured to use it; otherwise it is left out of the report.
 
 **Which model is used.** A request to `/ask`, `/stream` or `/ask-agentic` that names no `model` gets the active provider's default: `OLLAMA_MODEL` for Ollama, `LLM__MODEL` for any other provider. The application path uses the application's configured model (`llm_model`). Whichever applies, it must be a name the backend serves, for example vLLM's `--served-model-name` or `LLAMACPP_MODEL_ALIAS` below.
 
@@ -140,6 +140,18 @@ An Application whose `rag_strategy` is `agentic` runs the agentic graph (guardra
 `LLM__ALLOWED_ENDPOINT_HOSTS` (comma-separated, empty = any host) limits which hosts those endpoints may point at. A bare host allows any port; `host:port` allows only that port; matching is exact, never by suffix. A non-listed endpoint is rejected with `400` when an Application is created or updated, refused with a `500` naming the host if a saved one is used after the list changed, and the admin-only provider `test` and `models` actions answer `400` for a non-listed provider endpoint. Set it in production: those endpoints and actions make the API server call admin-supplied URLs.
 
 Embeddings are not per-Application: retrieval always embeds with the platform's `EMBEDDING__*` provider.
+
+### Changing the embedding model
+
+Vectors from different embedding models cannot be compared, so changing `EMBEDDING__MODEL` (or `EMBEDDING__DIMENSION`) invalidates every stored vector. The chunk index records the model its vectors came from in its mapping `_meta` (written when the index is created and by a re-embedding reindex). On startup the API compares it, and the index's vector dimension, with `EMBEDDING__*`. Model names are compared ignoring case, surrounding spaces and Ollama's `:latest` tag. On a mismatch:
+
+- ingestion is refused with `409`, naming the configured and indexed models;
+- every search runs on keywords (BM25) only, so answers are not built from meaningless nearest neighbours (pure vector search returns nothing);
+- `GET /api/v1/health` stays `200` but reports `status: degraded` with `services.embeddings_index: {status: "mismatch", configured, indexed, message}`.
+
+To fix it, re-embed the index with the configured model: `ragctl models reindex` in production, or `python -m src.cli.reindex --re-embed` in the API container (`--dry-run` previews). Then restart the API; the guard clears because the new index records the configured model. Alternatively, set `EMBEDDING__MODEL` back to the indexed model. A reindex without `--re-embed` copies the vectors and keeps the old model's record, so the guard stays.
+
+An index built before the model was recorded has no `_meta` and is never blocked on that alone. If the `embedding_model` labels on its chunks match the configured model, or it has no labelled chunks, the configured model is recorded on first startup (with a log warning). If the labels name another model, the index is reported `unverified` in health and the log, nothing is recorded, and search and ingestion keep working until you re-embed.
 
 ## Reranking
 

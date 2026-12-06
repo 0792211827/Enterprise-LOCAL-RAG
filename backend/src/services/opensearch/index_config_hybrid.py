@@ -4,6 +4,7 @@ This configuration supports both keyword search (BM25) and vector similarity sea
 using HNSW algorithm for approximate nearest neighbor search.
 """
 
+from typing import Any, Dict, Optional
 
 # lucene filters before it searches, so a narrow scope (one small Knowledge Base, one Conversation) still gets a full
 # set of nearest neighbours. Indices built before ADR-0001 use nmslib, which only post-filters; the reindex
@@ -45,9 +46,28 @@ ADDITIVE_FIELDS = {
 }
 
 
-def build_chunks_mapping(dimension: int) -> dict:
-    """Index mapping for document chunks with vector embeddings of ``dimension``."""
-    return {
+# The index mapping's ``_meta`` records which embedding model produced its vectors, so a changed EMBEDDING__MODEL
+# is detected at startup (``dimension_guard.check_index_embeddings``) even when the dimension did not change.
+META_EMBEDDING_KEY = "embedding"
+
+
+def normalize_model_name(name: Optional[str]) -> str:
+    """The form two model names are compared in: case, surrounding space and Ollama's ``:latest`` tag do not count."""
+    normalized = (name or "").strip().lower()
+    return normalized[: -len(":latest")] if normalized.endswith(":latest") else normalized
+
+
+def embedding_meta(model: str, dimension: int, provider: Optional[str] = None) -> Dict[str, Any]:
+    """The ``_meta`` of a chunk index whose vectors were produced by ``model``."""
+    return {META_EMBEDDING_KEY: {"model": model, "dimension": dimension, "provider": provider}}
+
+
+def build_chunks_mapping(dimension: int, meta: Optional[Dict[str, Any]] = None) -> dict:
+    """Index mapping for document chunks with vector embeddings of ``dimension``.
+
+    :param meta: the mapping's ``_meta`` (see :func:`embedding_meta`); omitted when the vectors' model is unknown.
+    """
+    mapping = {
         "settings": {
             "number_of_shards": 1,
             "number_of_replicas": 0,
@@ -112,6 +132,9 @@ def build_chunks_mapping(dimension: int) -> dict:
             },
         },
     }
+    if meta:
+        mapping["mappings"]["_meta"] = meta
+    return mapping
 
 
 # The default (1024) mapping, kept for callers that need a fixed one.

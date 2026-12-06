@@ -1,4 +1,4 @@
-// OIDC sign-in for the admin UI (NEXT_PUBLIC_AUTH_MODE=oidc): authorization
+// OIDC sign-in for the admin UI (RAG_PUBLIC_AUTH_MODE=oidc): authorization
 // code flow with PKCE against the buyer's IdP, as a public client.
 //
 // Tokens are held in memory only, never in localStorage, where any script
@@ -8,17 +8,16 @@
 
 import { InMemoryWebStorage, User, UserManager, WebStorageStateStore } from "oidc-client-ts";
 
-const ISSUER = process.env.NEXT_PUBLIC_OIDC_ISSUER || "";
-const CLIENT_ID = process.env.NEXT_PUBLIC_OIDC_CLIENT_ID || "";
-const SCOPE = process.env.NEXT_PUBLIC_OIDC_SCOPE || "openid profile email";
+import { runtimeConfig } from "@/lib/runtime-config";
 
 export const OIDC_CALLBACK_PATH = "/auth/callback";
 
 let manager: UserManager | null = null;
 
 export function oidcConfigError(): string | null {
-  if (!ISSUER || !CLIENT_ID) {
-    return "NEXT_PUBLIC_OIDC_ISSUER and NEXT_PUBLIC_OIDC_CLIENT_ID must be set at build time.";
+  const { oidcIssuer, oidcClientId } = runtimeConfig();
+  if (!oidcIssuer || !oidcClientId) {
+    return "RAG_PUBLIC_OIDC_ISSUER and RAG_PUBLIC_OIDC_CLIENT_ID must be set on the frontend server.";
   }
   return null;
 }
@@ -27,10 +26,11 @@ export function oidcConfigError(): string | null {
 export function userManager(): UserManager {
   if (!manager) {
     const origin = window.location.origin;
+    const { oidcIssuer, oidcClientId, oidcScope } = runtimeConfig();
     manager = new UserManager({
-      authority: ISSUER,
-      client_id: CLIENT_ID,
-      scope: SCOPE,
+      authority: oidcIssuer,
+      client_id: oidcClientId,
+      scope: oidcScope,
       redirect_uri: `${origin}${OIDC_CALLBACK_PATH}`,
       post_logout_redirect_uri: `${origin}/`,
       response_type: "code",

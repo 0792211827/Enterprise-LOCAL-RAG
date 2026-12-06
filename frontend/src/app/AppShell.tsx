@@ -13,7 +13,7 @@ import { OidcSession } from "@/components/OidcSession";
 import { UserShell } from "@/components/UserShell";
 import { ApiError } from "@/lib/api/client";
 import { authApi } from "@/lib/api/resources";
-import { AUTH_MODE } from "@/lib/auth";
+import { authMode } from "@/lib/auth";
 import { signIn, signOut } from "@/lib/oidc";
 import { homeFor, roleForPath, surfaceForPath } from "@/lib/surfaces";
 
@@ -28,7 +28,7 @@ import { homeFor, roleForPath, surfaceForPath } from "@/lib/surfaces";
 function Gate({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const oidc = AUTH_MODE === "oidc";
+  const oidc = authMode() === "oidc";
   const me = useQuery({ queryKey: ["auth", "me"], queryFn: authApi.me, retry: false });
 
   const roles = me.data?.roles;
@@ -67,5 +67,5 @@ function Gate({ children }: { children: ReactNode }) {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const gate = <Gate>{children}</Gate>;
-  return AUTH_MODE === "oidc" ? <OidcSession>{gate}</OidcSession> : gate;
+  return authMode() === "oidc" ? <OidcSession>{gate}</OidcSession> : gate;
 }

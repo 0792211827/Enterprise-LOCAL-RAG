@@ -1,0 +1,193 @@
+# Production deployment
+
+This guide installs Enterprise Local RAG on one Linux VM with a single command. The app VM runs no models. Chat and embeddings come from **Inference endpoints**: your own GPU **Model host** ([model-host.md](model-host.md)), any OpenAI-compatible server, or a cloud vendor ([ADR 0007](../adr/0007-models-are-pluggable-endpoints-never-on-the-app-host.md)).
+
+```
+ browser ──HTTPS──► app VM (this guide)                          Model host / vendor
+                     Caddy ─┬─ /          admin + chat UI          ┌──────────────────┐
+                            ├─ /api, /v1  API ───────────────────► │ chat model        │
+                            ├─ /idp       Keycloak (optional)      │ embedding model   │
+                            └─ /grafana   dashboards (optional)    └──────────────────┘
+                     PostgreSQL · OpenSearch · Redis (internal only)
+```
+
+## 1. Requirements
+
+| | Minimum | Recommended |
+|---|---|---|
+| App VM | 2 vCPU, **4 GB RAM**, 30 GB disk | 4 vCPU, 8 GB RAM, 60 GB+ disk |
+| OS | Ubuntu 22.04 or 24.04 LTS (amd64 or arm64) | |
+| Network | Ports 80 and 443 reachable by users; outbound HTTPS to ghcr.io and github.com | A DNS name pointing at the VM |
+| Models | An Inference endpoint for chat and one for embeddings (they can be the same) | A Model host on a GPU VM in the same private network |
+
+A 4 GB VM is fine for a small team (about 25 people). The installer detects 8 GB or more and gives the API and OpenSearch more memory and parallel ingestion. On a 4 GB VM it adds a 2 GB swap file.
+
+Disk use grows with your Documents: plan for about 3× the size of the files you upload.
+
+## 2. Set up the models first
+
+Pick one:
+
+- **Your own Model host (recommended, data stays in your network).** On a GPU VM, run:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo bash -s -- --model-host
+  ```
+  It prints an endpoint, an API key and the model names. Have them ready for step 3. See [model-host.md](model-host.md).
+- **An OpenAI-compatible server you already run**, such as vLLM, TEI, Ollama, LiteLLM, or Azure OpenAI through LiteLLM. You need the base URL including `/v1`, a key and the model names.
+- **A cloud vendor:** OpenAI, Google Gemini or Mistral. The installer has presets and asks you to confirm, because **questions and the full text of every Document then leave your network.**
+
+## 3. Install
+
+SSH to the app VM and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo bash
+```
+
+The installer asks:
+
+1. **Domain or IP.** With a domain, you get a trusted Let's Encrypt certificate automatically. The DNS record must point at the VM, and ports 80 and 443 must be open. With an IP, you get a self-signed certificate, and browsers warn about it once. HTTPS is used even on an IP because the sign-in flow (PKCE) only works in a secure context.
+2. **Who signs users in.** Choose the bundled Keycloak, or your company's identity provider over OpenID Connect (see section 4).
+3. **Where the chat model runs and where the embedding model runs.** It verifies both endpoints and detects the embedding dimension.
+4. **Optional extras:** Telemetry dashboards and the Connector.
+
+Then it:
+
+- installs Docker;
+- sets up the firewall: SSH, 80 and 443 only;
+- turns on automatic security updates;
+- pulls the images;
+- downloads the PDF parser models (about 1 GB, once);
+- starts everything;
+- schedules daily backups;
+- writes `/opt/enterprise-rag/credentials.txt` (root only).
+
+**Copy the backup key from that file somewhere safe.** Without it, a backup cannot be restored on another machine.
+
+### Unattended install
+
+Set the answers as environment variables. For example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo \
+  RAG_NONINTERACTIVE=1 RAG_YES=1 \
+  RAG_DOMAIN=rag.example.com RAG_ACME_EMAIL=it@example.com \
+  RAG_IDP=keycloak RAG_FIRST_ADMIN_USER=admin \
+  RAG_CHAT_SOURCE=modelhost RAG_CHAT_URL=http://10.0.0.5:11435/v1 RAG_CHAT_API_KEY=... RAG_CHAT_MODEL=qwen2.5:7b \
+  RAG_EMBED_SOURCE=same RAG_EMBED_MODEL=bge-m3 \
+  RAG_TELEMETRY=n RAG_CONNECTOR=n \
+  bash
+```
+
+| Variable | Meaning |
+|---|---|
+| `RAG_VERSION` | Release to install, such as `v1.2.0`. Default: the latest. |
+| `RAG_DOMAIN` / `RAG_ADDRESS` | Domain name, or IP for a self-signed certificate |
+| `RAG_ACME_EMAIL` | Contact for Let's Encrypt (domain only) |
+| `RAG_IDP` | `keycloak` or `external` |
+| `RAG_FIRST_ADMIN_USER` | First Admin's username in Keycloak (default `admin`) |
+| `RAG_OIDC_ISSUER`, `RAG_OIDC_CLIENT_ID`, `RAG_OIDC_AUDIENCE`, `RAG_OIDC_ROLES_CLAIM`, `RAG_OIDC_GROUPS_CLAIM`, `RAG_OIDC_ADMIN_ROLE`, `RAG_OIDC_USER_ROLE` | External identity provider settings |
+| `RAG_CHAT_SOURCE` | `modelhost`, `openai-compatible`, `openai`, `gemini` or `mistral` |
+| `RAG_CHAT_URL`, `RAG_CHAT_API_KEY`, `RAG_CHAT_MODEL` | Chat endpoint. The URL is not needed for the cloud presets. |
+| `RAG_EMBED_SOURCE` | As above, or `same` to reuse the chat endpoint and key |
+| `RAG_EMBED_URL`, `RAG_EMBED_API_KEY`, `RAG_EMBED_MODEL` | Embedding endpoint |
+| `RAG_EMBED_DIMENSION` | Skip the automatic dimension detection |
+| `RAG_TELEMETRY`, `RAG_CONNECTOR` | `y` or `n` |
+| `RAG_SKIP_FIREWALL=1` | Leave the firewall alone, for example when a cloud security group is used instead |
+| `RAG_HOME` | Install directory (default `/opt/enterprise-rag`) |
+
+### Before the first release is published, or with no internet access to GHCR
+
+`RAG_BUILD_FROM_SOURCE=1` clones the repository to `/opt/enterprise-rag/src` and builds the images on the VM. Building needs about 15 minutes and 4 GB of free RAM. `RAG_GIT_REF` selects the branch or tag.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo RAG_BUILD_FROM_SOURCE=1 bash
+```
+
+## 4. Sign-in
+
+**Bundled Keycloak.** It is served at `https://<host>/idp`, and its admin console is at `/idp/admin/`. The credentials are in `credentials.txt`. The first Admin signs in with a temporary password and must change it. To add people, open realm **rag** and put each person in a group:
+
+| Group | Gets |
+|---|---|
+| `rag-admins` | Admin (admin console, Knowledge Bases, Applications) |
+| `rag-users` | End user (chat) |
+| `rag-auditors` | Audit log access |
+
+Keycloak can itself federate to LDAP or Active Directory: see *User Federation* in its admin console.
+
+**Your own identity provider** (Entra ID, Okta, Google Workspace, an existing Keycloak, and so on):
+
+1. Register a public single-page application client with PKCE.
+2. Set the redirect URI to `https://<host>/auth/callback` and the post-logout URI to `https://<host>/`.
+3. Make sure the access token carries an audience the platform checks, plus a roles or groups claim that contains your Admin and End-user values.
+
+The installer reads the provider's discovery document to find its signing keys.
+
+## 5. Day-2 operations
+
+All operations go through `ragctl`. It is installed at `/usr/local/bin/ragctl`; run it with `sudo`.
+
+| Command | What it does |
+|---|---|
+| `ragctl status` | Shows containers, health, model endpoints and the last backup |
+| `ragctl logs [api]` | Follows logs |
+| `ragctl backup` | Takes an encrypted backup now. A daily backup also runs at 02:30, and the last 7 are kept in `/var/backups/enterprise-rag`. |
+| `ragctl restore <file>` | Restores a backup. This is also how you roll back. |
+| `ragctl upgrade [--to vX.Y.Z]` | Backs up, then moves to the latest (or given) release |
+| `ragctl models show` / `ragctl models check` | Shows or tests the Inference endpoints |
+| `ragctl models set-chat` | Switches the chat model or provider. No re-indexing is needed. |
+| `ragctl models set-embeddings` | Switches the embedding model, then re-embeds every Document |
+| `ragctl enable` / `ragctl disable` `telemetry` or `connector` | Turns optional parts on or off |
+| `ragctl config get` / `set` / `edit` | Reads or changes settings in `/opt/enterprise-rag/.env`, then applies them |
+| `ragctl stop` / `start` / `restart` | Controls the containers |
+| `ragctl uninstall [--purge]` | Removes the containers. `--purge` also deletes all data; backups are kept. |
+
+**Changing the embedding model** changes what every stored vector means. Until the re-index finishes, search falls back to keyword matching and uploads are refused. On a large corpus with a cloud vendor, the re-index also costs money. Changing the chat model is instant.
+
+**Backups** contain the database (including Keycloak's), the search index snapshot, uploaded files and the settings. They are encrypted with the key in `/opt/enterprise-rag/backup.key`. To also copy each backup to S3-compatible storage, set these with `ragctl config set`:
+
+- `RAG_BACKUP_S3_BUCKET`
+- `RAG_BACKUP_S3_ENDPOINT`
+- `RAG_BACKUP_S3_ACCESS_KEY`
+- `RAG_BACKUP_S3_SECRET_KEY`
+
+**Moving to a new VM:**
+
+1. Install on the new VM.
+2. Copy the backup file and `backup.key` to it.
+3. Run `sudo ragctl restore <file>`.
+
+## 6. Sizing and memory
+
+Memory limits per container are set in `/opt/enterprise-rag/.env` and can be changed with `ragctl config set`:
+
+| Service | 4 GB VM | 8 GB+ VM | Variable |
+|---|---|---|---|
+| API (includes the PDF parser) | 1.5 GB | 3 GB | `RAG_MEM_API` |
+| OpenSearch | 1.1 GB (heap 512 MB) | 2 GB (heap 1 GB) | `RAG_MEM_OPENSEARCH`, `RAG_OPENSEARCH_HEAP` |
+| Keycloak | 640 MB | 640 MB | `RAG_MEM_KEYCLOAK` |
+| PostgreSQL | 384 MB | 384 MB | `RAG_MEM_POSTGRES` |
+| Frontend, Caddy, Redis | 192 / 96 / 96 MB | same | `RAG_MEM_FRONTEND`, `RAG_MEM_CADDY`, `RAG_MEM_REDIS` |
+| Documents parsed at once | 1 | 2 | `INGESTION__CONCURRENCY` |
+
+Telemetry adds about 500 MB. If the API is restarted for running out of memory (`ragctl status` shows it) while it parses very large PDFs, raise `RAG_MEM_API`.
+
+## 7. Security posture
+
+- Only ports 22, 80 and 443 are open. PostgreSQL, OpenSearch and Redis are not published, and Redis has a password.
+- All containers restart automatically. Logs are capped at 3 × 10 MB per container. The application containers run as non-root users.
+- Sign-in is required (OIDC); API keys are enforced on `/v1/chat/completions`.
+- Secrets are generated at install time and kept in `/opt/enterprise-rag/.env` (mode 600).
+- Admins can point an Application at a different chat endpoint only on the hosts in `LLM__ALLOWED_ENDPOINT_HOSTS`. That defaults to the hosts you chose at install.
+- Remaining gap: inside the Docker network, OpenSearch runs without its security plugin. Nothing outside the VM can reach it.
+
+## 8. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| The installer stops at "a model endpoint check failed" | From the app VM, run `curl -H "Authorization: Bearer <key>" <url>/models`. On the Model host, check the firewall allows the app VM's IP (`sudo ragctl-models allow <ip>`). |
+| The browser can't reach the domain, or there is no certificate | DNS must point at the VM, and ports 80 and 443 must be open in any cloud security group. Check `ragctl logs caddy`. |
+| Sign-in loops or "invalid token" | Check `ragctl config get AUTH__ISSUER` matches the issuer in the token. With an external identity provider, check the audience and role values. |
+| Health shows `degraded` with `embeddings_index: mismatch` | The embedding model changed without a re-index. Run `sudo ragctl models reindex`. |
+| Everything is slow on a 4 GB VM | Run `ragctl status`. If swap is heavily used, move to 8 GB. |

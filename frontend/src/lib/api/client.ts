@@ -1,10 +1,18 @@
 // Central API layer. Components never call fetch() directly; they use the
 // typed resource modules built on this client.
 
-import { FETCH_CREDENTIALS, authHeaders, notifyAuthRequired } from "@/lib/auth";
+import { authHeaders, fetchCredentials, notifyAuthRequired } from "@/lib/auth";
+import { runtimeConfig } from "@/lib/runtime-config";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+/** The API base URL from the runtime config; "" means the API shares the UI's origin. */
+export function apiBase(): string {
+  return runtimeConfig().apiUrl;
+}
+
+/** The API's absolute origin, for showing to people and pasting into code samples. */
+export function apiDisplayBase(): string {
+  return apiBase() || (typeof window !== "undefined" ? window.location.origin : "");
+}
 
 export class ApiError extends Error {
   status: number;
@@ -35,9 +43,9 @@ async function parseError(res: Response): Promise<never> {
 }
 
 export async function apiGet<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase()}${path}`, {
     cache: "no-store",
-    credentials: FETCH_CREDENTIALS,
+    credentials: fetchCredentials(),
     headers: await authHeaders(),
   });
   if (!res.ok) return parseError(res);
@@ -49,9 +57,9 @@ export async function apiSend<T>(
   method: "POST" | "PUT" | "PATCH" | "DELETE",
   body?: unknown,
 ): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase()}${path}`, {
     method,
-    credentials: FETCH_CREDENTIALS,
+    credentials: fetchCredentials(),
     headers: {
       ...(await authHeaders()),
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -65,9 +73,9 @@ export async function apiSend<T>(
 
 /** Fetch a file with the caller's credentials (a plain link would carry none). */
 export async function apiDownload(path: string): Promise<{ blob: Blob; filename: string | null }> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase()}${path}`, {
     cache: "no-store",
-    credentials: FETCH_CREDENTIALS,
+    credentials: fetchCredentials(),
     headers: await authHeaders(),
   });
   if (!res.ok) return parseError(res);
@@ -86,9 +94,9 @@ export async function apiStreamEvents<T>(
   onEvent: (event: T) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase()}${path}`, {
     method: "POST",
-    credentials: FETCH_CREDENTIALS,
+    credentials: fetchCredentials(),
     headers: { ...(await authHeaders()), "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal,
@@ -114,9 +122,9 @@ export async function apiStreamEvents<T>(
 }
 
 export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase()}${path}`, {
     method: "POST",
-    credentials: FETCH_CREDENTIALS,
+    credentials: fetchCredentials(),
     headers: await authHeaders(),
     body: form,
   });

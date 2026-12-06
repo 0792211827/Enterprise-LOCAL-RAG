@@ -1,5 +1,5 @@
-import { FETCH_CREDENTIALS, authHeaders } from "@/lib/auth";
-import { API_BASE, apiDownload, apiGet, apiSend, apiStreamEvents, apiUpload } from "./client";
+import { authHeaders, fetchCredentials } from "@/lib/auth";
+import { apiDisplayBase, apiDownload, apiGet, apiSend, apiStreamEvents, apiUpload } from "./client";
 import type {
   ApiKey,
   ApiKeyWithSecret,
@@ -147,7 +147,7 @@ export const applicationsApi = {
  * "Send test request" button must exercise this and not `applicationsApi.ask`.
  */
 export const openaiApi = {
-  chatCompletionUrl: (baseUrl: string = API_BASE) =>
+  chatCompletionUrl: (baseUrl: string = apiDisplayBase()) =>
     `${baseUrl.replace(/\/$/, "")}/v1/chat/completions`,
   chatCompletion: async (
     baseUrl: string,
@@ -159,7 +159,7 @@ export const openaiApi = {
     // otherwise the signed-in admin's own credentials.
     const res = await fetch(openaiApi.chatCompletionUrl(baseUrl), {
       method: "POST",
-      credentials: FETCH_CREDENTIALS,
+      credentials: fetchCredentials(),
       headers: {
         "Content-Type": "application/json",
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : await authHeaders()),

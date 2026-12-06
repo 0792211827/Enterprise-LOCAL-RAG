@@ -98,9 +98,9 @@ async def _run(sample: SampleIngest, args: argparse.Namespace) -> int:
 
 def _guard(sample: SampleIngest) -> Optional[str]:
     """Why ingestion must not run, as the API refuses it: an index whose vectors disagree with configuration."""
-    from src.services.opensearch.dimension_guard import check_index_dimension
+    from src.services.opensearch.dimension_guard import check_index_embeddings
 
-    return check_index_dimension(sample.opensearch, sample.settings.embedding.dimension)
+    return check_index_embeddings(sample.opensearch, sample.settings.embedding).ingestion_refusal
 
 
 def main(argv: Optional[list] = None, sample: Optional[SampleIngest] = None) -> int:

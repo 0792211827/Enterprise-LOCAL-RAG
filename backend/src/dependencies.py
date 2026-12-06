@@ -25,6 +25,7 @@ from src.services.chat.limits import ChatLimiter
 from src.services.ingestion.url_fetch import UrlFetcher
 from src.services.ollama.client import OllamaClient
 from src.services.opensearch.client import OpenSearchClient
+from src.services.opensearch.dimension_guard import EmbeddingIndexState
 from src.services.pdf_parser.parser import PDFParserService
 from src.services.providers.embeddings.base import EmbeddingProvider
 from src.services.providers.llm.base import LLMProvider
@@ -143,6 +144,11 @@ def require_ingestion_ready(request: Request) -> None:
         raise HTTPException(status_code=409, detail=guard)
 
 
+def get_embedding_index_state(request: Request) -> Optional[EmbeddingIndexState]:
+    """How the chunk index's vectors relate to EMBEDDING__*; None when it was not checked (OpenSearch was down)."""
+    return getattr(request.app.state, "embedding_index", None)
+
+
 def get_audit_recorder(request: Request) -> AuditRecorder:
     """Get the audit recorder; apps assembled without the lifespan record nothing."""
     return getattr(request.app.state, "audit_recorder", None) or NoopAuditRecorder()
@@ -158,6 +164,7 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 DatabaseDep = Annotated[BaseDatabase, Depends(get_database)]
 SessionDep = Annotated[Session, Depends(get_db_session)]
 OpenSearchDep = Annotated[OpenSearchClient, Depends(get_opensearch_client)]
+EmbeddingIndexStateDep = Annotated[Optional[EmbeddingIndexState], Depends(get_embedding_index_state)]
 PDFParserDep = Annotated[PDFParserService, Depends(get_pdf_parser)]
 EmbeddingsDep = Annotated[EmbeddingProvider, Depends(get_embeddings_service)]
 VLMDep = Annotated[Optional[VLMProvider], Depends(get_vlm_provider)]

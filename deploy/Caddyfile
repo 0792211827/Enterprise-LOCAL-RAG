@@ -1,0 +1,45 @@
+# Single origin for the whole platform. RAG_SITE_ADDRESS is a domain (Let's Encrypt certificate, RAG_TLS = the
+# ACME e-mail) or an IP address (RAG_TLS=internal: a certificate from Caddy's own CA, which browsers warn about
+# once). HTTPS is required either way: the UI's sign-in (PKCE) needs a secure browser context.
+{
+	admin off
+}
+
+{$RAG_SITE_ADDRESS} {
+	tls {$RAG_TLS}
+	encode zstd gzip
+	request_body {
+		max_size {$RAG_MAX_BODY}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# API and the OpenAI-compatible endpoint. Streaming responses are flushed as they arrive.
+	@api path /api/* /v1/* /docs /openapi.json
+	handle @api {
+		reverse_proxy api:8000 {
+			flush_interval -1
+			transport http {
+				read_timeout 15m
+			}
+		}
+	}
+
+	handle /idp/* {
+		reverse_proxy keycloak:8080
+	}
+
+	handle /grafana* {
+		reverse_proxy grafana:3000
+	}
+
+	handle {
+		reverse_proxy frontend:3001
+	}
+}

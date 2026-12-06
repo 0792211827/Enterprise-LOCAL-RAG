@@ -1,0 +1,96 @@
+{
+  "realm": "rag",
+  "enabled": true,
+  "displayName": "Enterprise RAG",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "rememberMe": true,
+  "loginWithEmailAllowed": true,
+  "bruteForceProtected": true,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 28800,
+  "passwordPolicy": "length(12) and notUsername",
+  "roles": {
+    "realm": [
+      { "name": "rag-admin", "description": "Manages Knowledge Bases, Documents, Applications, Grants and keys" },
+      { "name": "rag-user", "description": "Asks questions of Applications" },
+      { "name": "rag-auditor", "description": "Reads the Audit log" }
+    ]
+  },
+  "groups": [
+    { "name": "rag-admins", "realmRoles": ["rag-admin", "rag-user"] },
+    { "name": "rag-users", "realmRoles": ["rag-user"] },
+    { "name": "rag-auditors", "realmRoles": ["rag-auditor"] }
+  ],
+  "defaultRoles": [],
+  "users": [
+    {
+      "username": "${RAG_FIRST_ADMIN_USER}",
+      "email": "${RAG_FIRST_ADMIN_EMAIL}",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Platform",
+      "lastName": "Admin",
+      "credentials": [{ "type": "password", "value": "${RAG_FIRST_ADMIN_PASSWORD}", "temporary": true }],
+      "groups": ["rag-admins"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "rag-ui",
+      "name": "Enterprise RAG",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "implicitFlowEnabled": false,
+      "frontchannelLogout": true,
+      "rootUrl": "${RAG_PUBLIC_URL}",
+      "baseUrl": "${RAG_PUBLIC_URL}/",
+      "redirectUris": ["${RAG_PUBLIC_URL}/*"],
+      "webOrigins": ["${RAG_PUBLIC_URL}"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "${RAG_PUBLIC_URL}/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "audience-rag-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "rag-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ]
+}

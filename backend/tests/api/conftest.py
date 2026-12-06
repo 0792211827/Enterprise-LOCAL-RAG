@@ -19,10 +19,23 @@ def index_dimension():
     return 1024
 
 
-def _make_opensearch_mock(index_dimension: int = 1024) -> MagicMock:
+@pytest.fixture
+def index_model():
+    """The embedding model the fake chunk index records; None: the configured one (the index agrees)."""
+    return None
+
+
+def _make_opensearch_mock(index_dimension: int = 1024, index_model: str | None = None) -> MagicMock:
+    from src.config import get_settings
+    from src.services.opensearch.client import IndexEmbeddingIdentity
+
     client = MagicMock()
     client.index_name = "rag-documents-chunks"
+    client.vector_search_enabled = True
     client.get_embedding_dimension = MagicMock(return_value=index_dimension)
+    client.get_index_embedding_identity = MagicMock(
+        return_value=IndexEmbeddingIdentity(index_dimension, index_model or get_settings().embedding.model)
+    )
     client.health_check = MagicMock(return_value=True)
     client.get_index_stats = MagicMock(
         return_value={"index_name": "rag-documents-chunks", "document_count": 0}
@@ -85,7 +98,7 @@ def telemetry(request):
 
 
 @pytest.fixture
-async def client(monkeypatch, index_dimension, telemetry):
+async def client(monkeypatch, index_dimension, index_model, telemetry):
     """HTTP client for API testing with the whole platform mocked (offline)."""
     import src.main as main
 
@@ -100,7 +113,7 @@ async def client(monkeypatch, index_dimension, telemetry):
 
     monkeypatch.setattr(main, "make_database", lambda: mock_database)
     monkeypatch.setattr(main, "make_telemetry", lambda settings: telemetry)
-    monkeypatch.setattr(main, "make_opensearch_client", lambda: _make_opensearch_mock(index_dimension))
+    monkeypatch.setattr(main, "make_opensearch_client", lambda: _make_opensearch_mock(index_dimension, index_model))
     monkeypatch.setattr(main, "make_pdf_parser_service", lambda: MagicMock())
     monkeypatch.setattr(main, "make_embeddings_service", lambda: embeddings)
     # One mock backs both: with LLM__PROVIDER=ollama (the default) the provider

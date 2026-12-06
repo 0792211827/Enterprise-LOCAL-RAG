@@ -34,7 +34,7 @@ services:
       # The embedding model (~2.3GB) is downloaded on first use. Without a
       # volume it lives in the container layer and is re-downloaded on every
       # rebuild, stalling the first ingestion for minutes.
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/data/hf-cache
       # Binary uploads (PDFs) are written here and re-read by reprocess.
       - rag_uploads:/tmp/rag-uploads
     networks:
@@ -70,7 +70,7 @@ services:
       - OTEL__EXPORT_TIMEOUT=${OTEL__EXPORT_TIMEOUT:-5}
       - OTEL__QUEUE_SIZE=${OTEL__QUEUE_SIZE:-2048}
     volumes:
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/data/hf-cache
       - rag_uploads:/tmp/rag-uploads
       - ${CONNECTOR_MOUNT_DIR:-./connector-mounts}:/mnt/sources:ro
     restart: unless-stopped

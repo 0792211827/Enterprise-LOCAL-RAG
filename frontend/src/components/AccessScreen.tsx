@@ -1,7 +1,7 @@
 "use client";
 import { ReactNode } from "react";
 import { SkeletonText, Wordmark } from "@/components/ui";
-import { API_BASE } from "@/lib/api/client";
+import { apiDisplayBase } from "@/lib/api/client";
 
 // Full-page screens for everything that happens before someone reaches an app: signing in, having
 // no access, a sign-in that failed, an API that cannot be reached. They are set in the User UI's
@@ -62,7 +62,7 @@ export function SignedOutScreen({ onSignIn }: { onSignIn?: () => void }) {
       <p>Your session is missing or has expired. Reload the page to sign in again through your company login.</p>
       <p className="text-sm text-subtle">
         If this keeps happening, the API needs a sign-in this build is not set up for. An administrator can set
-        NEXT_PUBLIC_AUTH_MODE when building the frontend.
+        RAG_PUBLIC_AUTH_MODE on the frontend server.
       </p>
     </Screen>
   );
@@ -137,7 +137,7 @@ export function ApiUnreachableScreen({ onRetry }: { onRetry: () => void }) {
       }
     >
       <p>
-        The page got no answer from the API at <span className="font-mono text-sm text-fg">{API_BASE}</span>. Check that the backend is
+        The page got no answer from the API at <span className="font-mono text-sm text-fg">{apiDisplayBase()}</span>. Check that the backend is
         running and that this address is the right one, then try again.
       </p>
     </Screen>

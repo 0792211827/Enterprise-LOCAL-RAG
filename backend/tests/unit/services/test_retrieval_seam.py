@@ -98,3 +98,16 @@ async def test_a_supplied_embedding_is_used_as_is(opensearch, embeddings):
 
     assert opensearch.search_unified.call_args.kwargs["query_embedding"] == [9.0]
     embeddings.embed_query.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "vector"])
+async def test_an_index_of_another_embedding_model_is_searched_by_keywords_only(opensearch, embeddings, mode):
+    opensearch.vector_search_enabled = False
+
+    result = await retrieve(opensearch, embeddings, "q", scope=None, mode=mode, query_embedding=[0.3, 0.4])
+
+    assert result.mode == "bm25"
+    kwargs = opensearch.search_unified.call_args.kwargs
+    assert kwargs["query_embedding"] is None and kwargs["use_hybrid"] is False
+    opensearch.search_chunks_vector.assert_not_called()
+    embeddings.embed_query.assert_not_called()

@@ -19,7 +19,7 @@ import {
   THead,
   Tr,
 } from "@/components/ui";
-import { API_BASE } from "@/lib/api/client";
+import { apiDisplayBase } from "@/lib/api/client";
 import { formatDateTime } from "@/lib/format";
 import { applicationsApi, openaiApi, systemApi } from "@/lib/api/resources";
 import { curlSnippet, pythonSnippet, typescriptSnippet } from "@/lib/snippets";
@@ -62,7 +62,7 @@ function KeyEnforcement() {
 
 export function ApiAccessTab({ app }: { app: Application }) {
   const qc = useQueryClient();
-  const [baseUrl, setBaseUrl] = useState(API_BASE);
+  const [baseUrl, setBaseUrl] = useState(apiDisplayBase);
   const [sample, setSample] = useState("curl");
   const [newKey, setNewKey] = useState<string | null>(null);
   const [keyName, setKeyName] = useState("");

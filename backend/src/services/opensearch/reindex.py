@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from .index_config_hybrid import KNN_ENGINE, build_chunks_mapping
+from .index_config_hybrid import KNN_ENGINE, META_EMBEDDING_KEY, build_chunks_mapping, embedding_meta, normalize_model_name
 
 SCROLL = "5m"
 
@@ -72,6 +72,13 @@ def _embedding_properties(raw: Any, index: str) -> Dict[str, Any]:
     return next(iter(mapping.values()))["mappings"]["properties"].get("embedding", {})
 
 
+def _recorded_meta(raw: Any, index: str) -> Optional[Dict[str, Any]]:
+    """The ``_meta`` naming the embedding model of ``index``'s vectors, or None when it records none."""
+    mapping = raw.indices.get_mapping(index=index)
+    meta = next(iter(mapping.values()))["mappings"].get("_meta") or {}
+    return meta if (meta.get(META_EMBEDDING_KEY) or {}).get("model") else None
+
+
 def _source_dimension(raw: Any, index: str) -> Optional[int]:
     dimension = _embedding_properties(raw, index).get("dimension")
     return int(dimension) if dimension is not None else None
@@ -112,11 +119,16 @@ async def run_reindex(
     keep_old: bool = False,
     dry_run: bool = False,
     say: Callable[[str], None] = print,
+    embedding_model: Optional[str] = None,
+    embedding_provider: Optional[str] = None,
 ) -> ReindexResult:
     """Reindex ``opensearch``'s chunk index onto the current mapping at ``dimension``.
 
     Chunks are re-embedded when the dimension changed or ``re_embed`` is set (a new embedding model of the same
     dimension); otherwise their vectors are copied as they are.
+
+    The new index's ``_meta`` records the model its vectors come from: ``embedding_model`` (EMBEDDING__MODEL) when
+    re-embedded, otherwise whatever the source recorded. That is what clears the API's model guard on its next start.
 
     :raises ReindexError: when it cannot start, or cannot finish safely (nothing is swapped in that case).
     """
@@ -129,6 +141,11 @@ async def run_reindex(
 
     source_dimension = _source_dimension(raw, live.index)
     embed = re_embed or source_dimension != dimension
+    source_meta = _recorded_meta(raw, live.index)
+    if embed:
+        meta = embedding_meta(embedding_model, dimension, embedding_provider) if embedding_model else None
+    else:
+        meta = source_meta
     total = raw.count(index=live.index)["count"]
     result = ReindexResult(source=live.index, target=target, re_embedded=embed, resumed=resumed, dry_run=dry_run)
 
@@ -145,6 +162,17 @@ async def run_reindex(
         f"Reindexing {total} chunk(s) from '{live.index}' into '{target}' ({KNN_ENGINE} engine, {dimension} dimensions"
         f"{', re-embedding every chunk' if embed else ', copying vectors as they are'}), then swapping the alias '{alias}'."
     )
+    recorded_model = (source_meta or {}).get(META_EMBEDDING_KEY, {}).get("model")
+    if (
+        not embed
+        and embedding_model
+        and recorded_model
+        and normalize_model_name(recorded_model) != normalize_model_name(embedding_model)
+    ):
+        say(
+            f"Note: '{live.index}' was built with the embedding model '{recorded_model}' but EMBEDDING__MODEL is "
+            f"'{embedding_model}'. Copying keeps the old vectors; add --re-embed to recompute them."
+        )
     if dry_run:
         say("Dry run: nothing was changed.")
         return result
@@ -156,7 +184,7 @@ async def run_reindex(
         embeddings = embeddings_factory()
 
     if not raw.indices.exists(index=target):
-        raw.indices.create(index=target, body=build_chunks_mapping(dimension))
+        raw.indices.create(index=target, body=build_chunks_mapping(dimension, meta))
 
     seen = failed = 0
     for page in _scroll(raw, live.index, batch_size):
@@ -195,6 +223,10 @@ async def run_reindex(
             "not swapped. Chunks were probably ingested or deleted during the run: stop ingestion and run the command "
             f"again. If '{target}' holds chunks that no longer exist in the source, delete it first (DELETE {target})."
         )
+
+    if meta:
+        # A resumed run may have created the index under another plan; record what it now holds.
+        raw.indices.put_mapping(index=target, body={"_meta": meta})
 
     if live.is_alias:
         actions = [{"remove": {"index": live.index, "alias": alias}}, {"add": {"index": target, "alias": alias}}]

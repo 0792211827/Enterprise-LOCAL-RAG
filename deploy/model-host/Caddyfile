@@ -1,0 +1,23 @@
+# Model host gateway: only the OpenAI-compatible /v1 API, only with the key.
+# MODEL_SITE is ":11435" (plain HTTP on a private network) or a domain name (automatic HTTPS on 443).
+{
+	admin off
+}
+
+{$MODEL_SITE} {
+	@unauthorized not header Authorization "Bearer {$MODEL_API_KEY}"
+	respond @unauthorized "unauthorized" 401
+
+	@notapi not path /v1/*
+	respond @notapi "not found" 404
+
+	request_body {
+		max_size 32MB
+	}
+	reverse_proxy 127.0.0.1:11434 {
+		flush_interval -1
+		transport http {
+			read_timeout 10m
+		}
+	}
+}

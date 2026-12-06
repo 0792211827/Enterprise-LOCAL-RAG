@@ -41,7 +41,7 @@ from src.services.ingestion.factory import make_ingestion_service
 from src.services.ingestion.runner import resume_interrupted
 from src.services.ingestion.url_fetch import make_url_fetcher
 from src.services.ollama.factory import make_ollama_client
-from src.services.opensearch.dimension_guard import check_index_dimension
+from src.services.opensearch.dimension_guard import check_index_embeddings
 from src.services.opensearch.factory import make_opensearch_client
 from src.services.pdf_parser.factory import make_pdf_parser_service
 from src.services.providers.llm.factory import make_llm_provider, make_provider_registry
@@ -121,11 +121,14 @@ async def lifespan(app: FastAPI):
             logger.info(f"OpenSearch ready: {stats['count']} documents indexed")
         except Exception:
             logger.info("OpenSearch index ready (stats unavailable)")
-        # Ingestion is refused (409) while the existing index disagrees with
-        # EMBEDDING__DIMENSION; search and the rest of the API stay up.
-        app.state.ingestion_guard = check_index_dimension(opensearch_client, settings.embedding.dimension)
-        if app.state.ingestion_guard is None:
-            logger.info("Chunk index dimension agrees with configuration")
+        # While the existing index's vectors come from another embedding model or dimension than EMBEDDING__*,
+        # ingestion is refused (409) and search runs on keywords alone; the rest of the API stays up.
+        embedding_index = check_index_embeddings(opensearch_client, settings.embedding)
+        app.state.embedding_index = embedding_index
+        app.state.ingestion_guard = embedding_index.ingestion_refusal
+        opensearch_client.vector_search_enabled = embedding_index.vector_search_enabled
+        if embedding_index.status == "ok":
+            logger.info("Chunk index embedding model and dimension agree with configuration")
     else:
         logger.warning("OpenSearch connection failed - search features will be limited")
 

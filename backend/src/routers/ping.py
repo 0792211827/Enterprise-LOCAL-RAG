@@ -1,8 +1,8 @@
 from fastapi import APIRouter
 from sqlalchemy import text
 
-from ..dependencies import DatabaseDep, LLMProviderDep, OpenSearchDep, SettingsDep
-from ..schemas.api.health import HealthResponse, ServiceStatus
+from ..dependencies import DatabaseDep, EmbeddingIndexStateDep, LLMProviderDep, OpenSearchDep, SettingsDep
+from ..schemas.api.health import EmbeddingIndexStatus, HealthResponse, ServiceStatus
 from ..services.ollama import OllamaClient
 
 router = APIRouter()
@@ -10,7 +10,11 @@ router = APIRouter()
 
 @router.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health_check(
-    settings: SettingsDep, database: DatabaseDep, opensearch_client: OpenSearchDep, llm: LLMProviderDep
+    settings: SettingsDep,
+    database: DatabaseDep,
+    opensearch_client: OpenSearchDep,
+    llm: LLMProviderDep,
+    embedding_index: EmbeddingIndexStateDep,
 ) -> HealthResponse:
     """Comprehensive health check endpoint for monitoring and load balancer probes.
 
@@ -55,19 +59,36 @@ async def health_check(
     _check_service("database", _check_database)
     _check_service("opensearch", _check_opensearch)
 
-    # Handle Ollama async check separately
-    # Ollama is only a hard dependency when the LLM or the embeddings run on it.
-    # Otherwise it is still reported, but its absence does not degrade the service.
-    ollama_required = "ollama" in (settings.llm.provider.lower(), settings.embedding.provider.lower())
-    try:
-        ollama_client = OllamaClient(settings)
-        ollama_health = await ollama_client.health_check()
-        services["ollama"] = ServiceStatus(status=ollama_health["status"], message=ollama_health["message"])
-        if ollama_health["status"] != "healthy" and ollama_required:
+    # Read at startup: vectors of another embedding model degrade the service (keyword search only, no ingestion),
+    # but the API itself is alive, so this never fails the probe.
+    if embedding_index is not None:
+
+        def _describe(model, dimension):
+            name = model or "unrecorded model"
+            return f"{name} ({dimension})" if dimension else name
+
+        services["embeddings_index"] = EmbeddingIndexStatus(
+            status="healthy" if embedding_index.status == "ok" else embedding_index.status,
+            message=embedding_index.message,
+            configured=_describe(embedding_index.configured_model, embedding_index.configured_dimension),
+            indexed=_describe(embedding_index.indexed_model, embedding_index.indexed_dimension)
+            if embedding_index.indexed_model or embedding_index.indexed_dimension
+            else None,
+        )
+        if embedding_index.status == "mismatch":
             overall_status = "degraded"
-    except Exception as e:
-        services["ollama"] = ServiceStatus(status="unhealthy", message=str(e))
-        if ollama_required:
+
+    # Ollama is probed only when the LLM or the embeddings run on it; with other providers it is
+    # not part of the deployment at all (docs/adr/0007), so reporting it would only show a false alarm.
+    if "ollama" in (settings.llm.provider.lower(), settings.embedding.provider.lower()):
+        try:
+            ollama_client = OllamaClient(settings)
+            ollama_health = await ollama_client.health_check()
+            services["ollama"] = ServiceStatus(status=ollama_health["status"], message=ollama_health["message"])
+            if ollama_health["status"] != "healthy":
+                overall_status = "degraded"
+        except Exception as e:
+            services["ollama"] = ServiceStatus(status="unhealthy", message=str(e))
             overall_status = "degraded"
 
     # The configured LLM backend (LLM__PROVIDER), whatever it is.

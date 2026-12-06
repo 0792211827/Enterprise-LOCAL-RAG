@@ -8,6 +8,11 @@ import "@fontsource-variable/jetbrains-mono";
 import "./globals.css";
 import { AppShell } from "./AppShell";
 import { Providers } from "./providers";
+import { runtimeConfigScript, serverRuntimeConfig } from "@/lib/runtime-config";
+
+// Rendered per request so the injected runtime config comes from the environment at start-up,
+// never from the build.
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "Enterprise Local RAG",
@@ -17,6 +22,9 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: runtimeConfigScript(serverRuntimeConfig()) }} />
+      </head>
       <body>
         <a href="#main" className="skip-link">
           Skip to content

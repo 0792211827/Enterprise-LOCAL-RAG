@@ -2,13 +2,21 @@
 
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from opensearchpy import OpenSearch, Transport
 from src.config import Settings
 from src.services.telemetry import current_telemetry
 
-from .index_config_hybrid import ADDITIVE_FIELDS, HYBRID_RRF_PIPELINE, KNN_ENGINE, build_chunks_mapping
+from .index_config_hybrid import (
+    ADDITIVE_FIELDS,
+    HYBRID_RRF_PIPELINE,
+    KNN_ENGINE,
+    META_EMBEDDING_KEY,
+    build_chunks_mapping,
+    embedding_meta,
+)
 from .query_builder import NOT_IN_A_PARTITION, NOT_STAGED, RESTRICTION_FIELD, QueryBuilder, partition_filters, restriction_filter
 
 logger = logging.getLogger(__name__)
@@ -47,6 +55,18 @@ def knn_k(size: int, filter_clause: Any) -> int:
     return min(size * KNN_FILTER_OVERSAMPLE, KNN_MAX_CANDIDATES)
 
 
+@dataclass(frozen=True)
+class IndexEmbeddingIdentity:
+    """What the live chunk index says about its vectors: the mapping's dimension and the model its ``_meta`` records.
+
+    ``model`` is None for an index built before the model was recorded.
+    """
+
+    dimension: Optional[int]
+    model: Optional[str] = None
+    provider: Optional[str] = None
+
+
 class TimedTransport(Transport):
     """Every call to the cluster goes through here, so each is timed and counted once, whatever method made it."""
 
@@ -60,6 +80,9 @@ class OpenSearchClient:
 
     _engine: Optional[str] = None
     _engine_read_at: Optional[float] = None
+    # False while the index's vectors come from another embedding model than the configured one (set at startup from
+    # ``dimension_guard.check_index_embeddings``): every search then runs on keywords (BM25) alone.
+    vector_search_enabled: bool = True
 
     def __init__(self, host: str, settings: Settings):
         self.host = host
@@ -87,13 +110,36 @@ class OpenSearchClient:
 
     def get_embedding_dimension(self) -> Optional[int]:
         """The vector dimension the existing chunk index was created with, or None if there is no index."""
+        identity = self.get_index_embedding_identity()
+        return identity.dimension if identity else None
+
+    def get_index_embedding_identity(self) -> Optional[IndexEmbeddingIdentity]:
+        """The dimension and recorded embedding model of the existing chunk index, or None if there is no index."""
         if not self.client.indices.exists(index=self.index_name):
             return None
         mapping = self.client.indices.get_mapping(index=self.index_name)
         # An alias may resolve to a differently named index; take the first.
-        properties = next(iter(mapping.values()))["mappings"]["properties"]
-        dimension = properties.get("embedding", {}).get("dimension")
-        return int(dimension) if dimension is not None else None
+        mappings = next(iter(mapping.values()))["mappings"]
+        dimension = mappings.get("properties", {}).get("embedding", {}).get("dimension")
+        recorded = (mappings.get("_meta") or {}).get(META_EMBEDDING_KEY) or {}
+        return IndexEmbeddingIdentity(
+            dimension=int(dimension) if dimension is not None else None,
+            model=recorded.get("model") or None,
+            provider=recorded.get("provider") or None,
+        )
+
+    def record_embedding_identity(self, model: str, dimension: int, provider: Optional[str] = None) -> None:
+        """Record in the chunk index's ``_meta`` that its vectors come from ``model``."""
+        self.client.indices.put_mapping(index=self.index_name, body={"_meta": embedding_meta(model, dimension, provider)})
+
+    def chunk_embedding_models(self, limit: int = 20) -> Dict[str, int]:
+        """How many chunks carry each ``embedding_model`` label (chunks without one are not counted)."""
+        response = self.client.search(
+            index=self.index_name,
+            body={"size": 0, "aggs": {"models": {"terms": {"field": "embedding_model", "size": limit}}}},
+        )
+        buckets = response.get("aggregations", {}).get("models", {}).get("buckets", [])
+        return {bucket["key"]: bucket["doc_count"] for bucket in buckets}
 
     def knn_engine(self) -> Optional[str]:
         """The k-NN engine of the live chunk index, or None when unknown (no index yet, cluster unreachable)."""
@@ -180,9 +226,9 @@ class OpenSearchClient:
                 logger.info(f"Deleted existing hybrid index: {self.index_name}")
 
             if not self.client.indices.exists(index=self.index_name):
-                self.client.indices.create(
-                    index=self.index_name, body=build_chunks_mapping(self.settings.embedding.dimension)
-                )
+                embedding = self.settings.embedding
+                meta = embedding_meta(embedding.model, embedding.dimension, embedding.provider)
+                self.client.indices.create(index=self.index_name, body=build_chunks_mapping(embedding.dimension, meta))
                 logger.info(f"Created hybrid index: {self.index_name}")
                 return True
 
@@ -255,6 +301,11 @@ class OpenSearchClient:
         :returns: Search results
         """
         if scope_matches_nothing(knowledge_base_ids):
+            return dict(NO_RESULTS, hits=[])
+        if not self.vector_search_enabled:
+            # Without query text there is no keyword search to fall back to; nearest neighbours from another
+            # model's vectors would be noise, so none are returned.
+            logger.warning("Vector search skipped: the chunk index was built with another embedding model")
             return dict(NO_RESULTS, hits=[])
         try:
             # Build filter
@@ -356,6 +407,7 @@ class OpenSearchClient:
         latest: bool,
         knowledge_base_ids: Optional[List[str]] = None,
         principal_keys: Optional[Iterable[str]] = None,
+        partition: Optional[Tuple[str, str]] = None,
     ) -> Dict[str, Any]:
         """Pure BM25 search implementation."""
         builder = QueryBuilder(
@@ -366,6 +418,7 @@ class OpenSearchClient:
             latest_papers=latest,
             search_chunks=True,  # Enable chunk search mode
             knowledge_base_ids=knowledge_base_ids,
+            partition=partition,
             principal_keys=principal_keys,
         )
         search_body = builder.build()
@@ -402,7 +455,20 @@ class OpenSearchClient:
 
         :param partition: ``(owner_subject, conversation_id)`` to search that Conversation's private partition
             instead of the Knowledge Bases (which never include partition chunks).
+
+        While ``vector_search_enabled`` is off the kNN leg is dropped and the same scope is searched by keywords alone.
         """
+        if not self.vector_search_enabled:
+            return self._search_bm25_only(
+                query=query,
+                size=size,
+                from_=0,
+                categories=categories,
+                latest=False,
+                knowledge_base_ids=knowledge_base_ids,
+                principal_keys=principal_keys,
+                partition=partition,
+            )
         builder = QueryBuilder(
             query=query,
             size=size * 2,

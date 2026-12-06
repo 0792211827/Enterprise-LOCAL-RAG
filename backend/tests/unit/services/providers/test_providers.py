@@ -27,6 +27,14 @@ class TestEmbeddingFactory:
         assert provider.model_name == "BAAI/bge-m3"
         assert provider.dimension == 1024
 
+    def test_missing_sentence_transformers_names_the_way_out(self, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+        provider = HuggingFaceEmbeddingProvider()
+        with pytest.raises(ImportError, match="local-embeddings.*EMBEDDING__PROVIDER=openai_compatible/ollama"):
+            provider._ensure_model()
+
     def test_ollama_provider_selected(self):
         settings = _settings(embedding=EmbeddingSettings(provider="ollama", model="bge-m3"))
         provider = make_embedding_provider(settings)

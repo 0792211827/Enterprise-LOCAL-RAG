@@ -6,6 +6,9 @@ It is never run implicitly, and a run that stops part-way is resumed by running 
     python -m src.cli.reindex --dry-run         # show the plan, change nothing
     python -m src.cli.reindex                   # build, copy, swap
     python -m src.cli.reindex --re-embed        # also recompute every vector (a new model of the same dimension)
+
+The new index records the embedding model of its vectors in its mapping ``_meta`` (EMBEDDING__MODEL when re-embedded),
+so the API's model guard -- ingestion refused, keyword-only search -- clears on its next start.
     python -m src.cli.reindex --keep-old        # keep the previous index for rollback (default: delete it after the swap)
 
 or ``make reindex`` against the running ``rag-api`` container. Pause ingestion while it runs: chunks written to
@@ -60,6 +63,8 @@ def main(argv: Optional[list] = None, opensearch: Any = None, embeddings: Any = 
                 batch_size=args.batch_size,
                 keep_old=args.keep_old,
                 dry_run=args.dry_run,
+                embedding_model=settings.embedding.model,
+                embedding_provider=settings.embedding.provider,
             )
         )
     except ReindexError as error:

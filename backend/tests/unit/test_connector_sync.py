@@ -21,7 +21,7 @@ from src.models.document import Document
 from src.repositories import RestrictionRepository
 from src.services.connectors import ConnectorError, ConnectorSync, S3Source
 from src.services.ingestion.factory import make_ingestion_service
-from src.services.opensearch.client import OpenSearchClient
+from src.services.opensearch.client import IndexEmbeddingIdentity, OpenSearchClient
 from src.services.pdf_parser.parser import PDFParserService
 
 from tests.audit_support import opener, sqlite_session_factory
@@ -555,7 +555,7 @@ async def test_a_disabled_or_unknown_connector_is_refused(world):
 # --- the command --------------------------------------------------------------------------------------------------- #
 def run_cli(world, *argv):
     world.opensearch.setup_indices = lambda: None
-    world.opensearch.get_embedding_dimension = lambda: None
+    world.opensearch.get_index_embedding_identity = lambda: None
     return connector_cli.main(list(argv), sync=world.sync)
 
 
@@ -589,7 +589,7 @@ def test_the_command_refuses_to_ingest_into_an_index_that_needs_a_reindex(world,
     write(world, "leave.txt")
     world.opensearch.setup_indices = lambda: None
     world.opensearch.index_name = "chunks"
-    world.opensearch.get_embedding_dimension = lambda: 4096  # the index holds other-sized vectors
+    world.opensearch.get_index_embedding_identity = lambda: IndexEmbeddingIdentity(4096)  # other-sized vectors
 
     code = connector_cli.main(["sync", "hr-share"], sync=world.sync)
 
@@ -763,7 +763,7 @@ class TestS3Source:
 def test_the_schedule_runs_rounds_waits_between_them_and_survives_a_failed_one(world, capsys):
     write(world, "leave.txt")
     world.opensearch.setup_indices = lambda: None
-    world.opensearch.get_embedding_dimension = lambda: None
+    world.opensearch.get_index_embedding_identity = lambda: None
     waits = []
 
     connector_cli._schedule(world.sync, 15, allow_empty=False, sleep=waits.append, rounds=1)

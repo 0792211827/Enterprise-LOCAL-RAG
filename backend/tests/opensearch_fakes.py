@@ -39,14 +39,23 @@ class FakeCluster:
             get=self._get,
             get_mapping=self._get_mapping,
             create=self._create,
+            put_mapping=self._put_mapping,
             refresh=lambda index: None,
             update_aliases=self._update_aliases,
             delete=lambda index: self.indices_data.pop(index, None),
         )
 
     # -- test setup ------------------------------------------------------------------------------------------ #
-    def add_index(self, name: str, dimension: int, engine: str, docs: Dict[str, Dict[str, Any]], alias: Optional[str] = None):
-        self.indices_data[name] = {"dimension": dimension, "engine": engine, "docs": dict(docs)}
+    def add_index(
+        self,
+        name: str,
+        dimension: int,
+        engine: str,
+        docs: Dict[str, Dict[str, Any]],
+        alias: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ):
+        self.indices_data[name] = {"dimension": dimension, "engine": engine, "docs": dict(docs), "meta": meta}
         if alias:
             self.aliases.setdefault(alias, []).append(name)
 
@@ -71,9 +80,10 @@ class FakeCluster:
         return {
             self.resolve(index): {
                 "mappings": {
+                    **({"_meta": data["meta"]} if data.get("meta") else {}),
                     "properties": {
                         "embedding": {"type": "knn_vector", "dimension": data["dimension"], "method": {"engine": data["engine"]}}
-                    }
+                    },
                 }
             }
         }
@@ -84,7 +94,12 @@ class FakeCluster:
             "dimension": embedding["dimension"],
             "engine": embedding["method"]["engine"],
             "docs": {},
+            "meta": body["mappings"].get("_meta"),
         }
+
+    def _put_mapping(self, index, body):
+        if "_meta" in body:
+            self.indices_data[self.resolve(index)]["meta"] = body["_meta"]
 
     def _update_aliases(self, body):
         for action in body["actions"]:

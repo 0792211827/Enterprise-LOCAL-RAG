@@ -1,6 +1,6 @@
 from typing import Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializeAsAny
 
 
 class ServiceStatus(BaseModel):
@@ -10,6 +10,13 @@ class ServiceStatus(BaseModel):
     message: Optional[str] = Field(None, description="Status message", example="Connected successfully")
 
 
+class EmbeddingIndexStatus(ServiceStatus):
+    """The chunk index's vectors against the configured embedding model (``mismatch``: re-embed the index)."""
+
+    configured: str = Field(..., description="EMBEDDING__MODEL and dimension", example="BAAI/bge-m3 (1024)")
+    indexed: Optional[str] = Field(None, description="The model and dimension the index was built with")
+
+
 class HealthResponse(BaseModel):
     """Health check response model."""
 
@@ -17,7 +24,7 @@ class HealthResponse(BaseModel):
     version: str = Field(..., description="Application version", example="0.1.0")
     environment: str = Field(..., description="Deployment environment", example="development")
     service_name: str = Field(..., description="Service identifier", example="rag-api")
-    services: Optional[Dict[str, ServiceStatus]] = Field(None, description="Individual service statuses")
+    services: Optional[Dict[str, SerializeAsAny[ServiceStatus]]] = Field(None, description="Individual service statuses")
 
     class Config:
         """Pydantic configuration."""

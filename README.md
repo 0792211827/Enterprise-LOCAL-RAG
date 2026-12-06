@@ -4,7 +4,13 @@
 A self-hosted, **local-first** Enterprise RAG-as-a-Service platform. It ingests
 documents, indexes them for hybrid (BM25 + vector) retrieval, and answers
 questions with a local LLM — including an **agentic RAG** workflow built on
-LangGraph. Everything runs locally with **no external AI APIs** required.
+LangGraph. Everything can run inside your network with **no external AI APIs**:
+models are pluggable Inference endpoints (your own GPU Model host, any
+OpenAI-compatible server, or, if the Operator chooses, a cloud vendor).
+
+**Deploying to a server?** One command on an Ubuntu VM:
+`curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo bash`.
+See [docs/deployment/production.md](docs/deployment/production.md).
 
 ## ✨ Features
 
@@ -190,8 +196,10 @@ they pass). `e2e/final-pass.spec.ts` holds the whole-app checks: landmarks, one
 heading per page, no icon glyphs, no horizontal overflow, skip link, visible focus
 and reduced motion.
 
-The browser calls the API at `http://localhost:8000` (configurable via the
-`NEXT_PUBLIC_API_URL` build arg in `compose.yml`). The backend enables CORS for
+The browser calls the API at `http://localhost:8000` in `compose.yml`. The
+frontend server reads `RAG_PUBLIC_API_URL` from its environment at start-up, so
+one image works on any host; left empty, the UI calls the API on its own origin
+(a reverse proxy serving `/api` and `/v1`). The backend enables CORS for
 `localhost:3000/3001` out of the box.
 
 ## ⚙️ Configuration
@@ -389,8 +397,8 @@ application's own access.
 
 ### Admin UI sign-in
 
-The admin UI picks how to authenticate at **build time** with
-`NEXT_PUBLIC_AUTH_MODE`:
+The admin UI picks how to authenticate from `RAG_PUBLIC_AUTH_MODE` in the
+frontend container's environment, read at start-up (no rebuild needed):
 
 | Value | Use with | Behaviour |
 |-------|----------|-----------|
@@ -399,19 +407,21 @@ The admin UI picks how to authenticate at **build time** with
 | `oidc` | `AUTH__MODE=jwt` | Authorization-code + PKCE sign-in against your IdP as a public client. The access token is kept in memory only. |
 
 For `oidc`, register a public client whose redirect URI is
-`https://<ui-host>/auth/callback`. Then pass the build args through a compose
+`https://<ui-host>/auth/callback`. Then set the variables through a compose
 override. `compose.yml` itself needs no change:
 
 ```yaml
 # compose.override.yml
 services:
   frontend:
-    build:
-      args:
-        NEXT_PUBLIC_AUTH_MODE: oidc
-        NEXT_PUBLIC_OIDC_ISSUER: https://sso.corp.internal/realms/acme
-        NEXT_PUBLIC_OIDC_CLIENT_ID: rag-admin-ui
+    environment:
+      RAG_PUBLIC_AUTH_MODE: oidc
+      RAG_PUBLIC_OIDC_ISSUER: https://sso.corp.internal/realms/acme
+      RAG_PUBLIC_OIDC_CLIENT_ID: rag-admin-ui
+      # RAG_PUBLIC_OIDC_SCOPE defaults to "openid profile email"
 ```
+
+The older `NEXT_PUBLIC_*` build args are still accepted as defaults.
 
 The IdP's access token must carry the audience in `AUTH__AUDIENCE`. The
 sidebar shows the signed-in subject and roles. An expired session raises a
@@ -793,6 +803,14 @@ be compared (`make eval-compare`), for example before and after enabling the rer
 
 ## 🛡️ Production hardening
 
+For a production server, use the packaged deployment in `deploy/`. It is
+installed with one command and managed with `ragctl`, and covers HTTPS, sign-in,
+backups, upgrades and memory limits for a 4 GB VM. See
+[docs/deployment/production.md](docs/deployment/production.md) and
+[docs/deployment/model-host.md](docs/deployment/model-host.md). The rest of this
+section is for running the development `compose.yml` stack behind your own
+proxy.
+
 `compose.yml` publishes every service on every host interface, which is
 convenient on a laptop and wrong anywhere else. The opt-in
 `compose.hardened.yml` overlay removes that:
@@ -814,8 +832,9 @@ The containers talk to each other exactly as before (`postgres:5432`,
 `RAG_BIND_ADDRESS` publishes on a specific internal interface instead of
 loopback, and `RAG_API_PORT` and `RAG_FRONTEND_PORT`
 change the host ports. The admin UI calls the API from the browser at
-`NEXT_PUBLIC_API_URL`, which is baked in at build time. Set it to the URL your
-proxy serves the API on. It stacks with other overlays; put it last:
+`RAG_PUBLIC_API_URL`, read by the frontend container at start-up. Set it to the
+URL your proxy serves the API on, or leave it empty when the proxy serves the UI
+and API on one origin. It stacks with other overlays; put it last:
 `docker compose -f compose.yml -f compose.override.yml -f compose.hardened.yml up -d`.
 
 Plain `make health` reports OpenSearch and Ollama as "not responding" on a
@@ -826,7 +845,7 @@ health-hardened` checks them from inside the network instead.
 
 - Turn on identity: `AUTH__MODE=jwt` or `trusted_header` (see
   [Authentication](#-authentication)). For the admin UI, also set
-  `NEXT_PUBLIC_AUTH_MODE`. If you use `trusted_header`, make sure the API is
+  `RAG_PUBLIC_AUTH_MODE`. If you use `trusted_header`, make sure the API is
   reachable only through the proxy that sets the headers.
 - Turn on the audit log: `AUDIT__LEVEL=metadata` or `full`.
 - Change the default credentials. PostgreSQL's `rag_password` is in

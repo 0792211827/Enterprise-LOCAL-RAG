@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# ragctl-models: turn a GPU VM into a Model host for Enterprise Local RAG (docs/adr/0007).
+#
+#   ragctl-models install            NVIDIA driver + container toolkit, Ollama, key-protected gateway, models
+#   ragctl-models status             containers, GPU, loaded models, endpoint
+#   ragctl-models pull <model>       download another model (any name from https://ollama.com/library)
+#   ragctl-models rm <model>         delete a model
+#   ragctl-models list               downloaded models
+#   ragctl-models allow <ip>         let another app VM reach the endpoint
+#   ragctl-models key [--rotate]     show (or replace) the API key
+#   ragctl-models test               chat + embeddings round trip through the gateway
+#   ragctl-models logs [service]     follow logs (ollama, gateway)
+#   ragctl-models uninstall [--purge]
+#
+# Unattended install: RAG_NONINTERACTIVE=1 RAG_APP_IPS=10.0.0.4 [RAG_MODELHOST_CHAT_MODEL=qwen2.5:7b]
+#   [RAG_MODELHOST_EMBED_MODEL=bge-m3] [RAG_MODELHOST_DOMAIN=models.example.com] [RAG_MODELHOST_CPU=1]
+# Prefer vLLM or TEI? Any OpenAI-compatible server works; see docs/deployment/model-host.md.
+set -Eeuo pipefail
+
+RAG_HOME="${RAG_HOME:-/opt/enterprise-rag}"
+MH_HOME="$RAG_HOME/model-host"
+ENV_FILE="$MH_HOME/.env"
+NONINTERACTIVE="${RAG_NONINTERACTIVE:-0}"
+PORT=11435
+
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B='' G='' Y='' R='' N=''; fi
+log()  { printf '%s==>%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%sWARNING:%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%sERROR:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+trap 'die "command failed (line $LINENO): $BASH_COMMAND"' ERR
+
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo ragctl-models $*)"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+tty_ok() { [ "$NONINTERACTIVE" != "1" ] && { [ -t 0 ] || [ -r /dev/tty ]; }; }
+ask() {
+  local var=$1 q=$2 def=${3:-} ans
+  if [ -n "${!var:-}" ]; then return; fi
+  if ! tty_ok; then
+    [ -n "$def" ] || die "$var is required in unattended mode"
+    printf -v "$var" '%s' "$def"; return
+  fi
+  read -r -p "$q${def:+ [$def]}: " ans </dev/tty || true
+  printf -v "$var" '%s' "${ans:-$def}"
+}
+confirm() {
+  local ans
+  if [ "${RAG_YES:-0}" = "1" ]; then return 0; fi
+  tty_ok || return 1
+  read -r -p "$1 [y/N]: " ans </dev/tty || true
+  [[ "$ans" =~ ^[Yy] ]]
+}
+
+env_get() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1 || true; }
+env_set() {
+  local tmp; touch "$ENV_FILE"; chmod 600 "$ENV_FILE"; tmp=$(mktemp)
+  K="$1" V="$2" awk 'BEGIN{k=ENVIRON["K"]; v=ENVIRON["V"]; done=0}
+    index($0, k"=")==1 {print k"="v; done=1; next} {print}
+    END{if(!done) print k"="v}' "$ENV_FILE" >"$tmp"
+  cat "$tmp" >"$ENV_FILE"; rm -f "$tmp"
+}
+
+dc() {
+  local files=(-f "$MH_HOME/compose.yml")
+  [ "$(env_get MODEL_GPU)" = 1 ] && files+=(-f "$MH_HOME/compose.gpu.yml")
+  docker compose --project-directory "$MH_HOME" -p rag-models "${files[@]}" --env-file "$ENV_FILE" "$@"
+}
+installed() { [ -f "$ENV_FILE" ] && [ -n "$(env_get MODEL_API_KEY)" ]; }
+need_installed() { installed || die "not installed; run: sudo ragctl-models install"; }
+ollama() { dc exec -T ollama ollama "$@"; }
+
+endpoint() {
+  local site; site=$(env_get MODEL_SITE)
+  if [[ "$site" == :* ]]; then echo "http://$(primary_ip)$site/v1"; else echo "https://$site/v1"; fi
+}
+primary_ip() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}'; }
+
+# ── host preparation ────────────────────────────────────────────────────────────────────────────────────────────
+has_nvidia_gpu() { [[ "$(lspci 2>/dev/null)" == *[Nn][Vv][Ii][Dd][Ii][Aa]* ]]; }
+
+install_docker() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl gnupg openssl python3 ufw pciutils unattended-upgrades >/dev/null
+  if ! have docker; then log "Installing Docker Engine"; curl -fsSL https://get.docker.com | sh >/dev/null; fi
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
+    >/etc/apt/apt.conf.d/20auto-upgrades
+}
+
+# Returns 0 when the GPU is usable from containers; exits asking for a reboot after installing the driver.
+setup_gpu() {
+  if [ "${RAG_MODELHOST_CPU:-0}" = 1 ]; then return 1; fi
+  if ! has_nvidia_gpu; then
+    warn "No NVIDIA GPU found. Models will run on the CPU: fine for testing, too slow for real use."
+    confirm "Continue without a GPU?" || die "cancelled"
+    return 1
+  fi
+  if ! nvidia-smi >/dev/null 2>&1; then
+    log "Installing the NVIDIA driver"
+    apt-get install -y -qq ubuntu-drivers-common >/dev/null
+    ubuntu-drivers install --gpgpu >/dev/null 2>&1 || ubuntu-drivers autoinstall
+    echo
+    echo "${B}The NVIDIA driver is installed. Reboot, then run the same command again:${N}"
+    echo "  sudo reboot"
+    echo "  sudo ragctl-models install"
+    exit 0
+  fi
+  if ! have nvidia-ctk; then
+    log "Installing the NVIDIA Container Toolkit"
+    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey |
+      gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+    curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |
+      sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+        >/etc/apt/sources.list.d/nvidia-container-toolkit.list
+    apt-get update -qq
+    apt-get install -y -qq nvidia-container-toolkit >/dev/null
+  fi
+  nvidia-ctk runtime configure --runtime=docker >/dev/null
+  systemctl restart docker
+  return 0
+}
+
+gpu_vram_gb() { nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END {print int(s/1024)}'; }
+
+# A sensible default chat model for the GPU memory available; the Operator can choose any other.
+default_chat_model() {
+  local vram; vram=$(gpu_vram_gb); vram=${vram:-0}
+  if   [ "$vram" -ge 40 ]; then echo "qwen2.5:32b"
+  elif [ "$vram" -ge 20 ]; then echo "qwen2.5:14b"
+  elif [ "$vram" -ge 10 ]; then echo "qwen2.5:7b"
+  else echo "qwen2.5:3b"; fi
+}
+
+firewall() {
+  [ "${RAG_SKIP_FIREWALL:-0}" = 1 ] && return
+  local ssh_port=${SSH_CONNECTION##* }; ssh_port=${ssh_port:-22}
+  ufw allow "${ssh_port}/tcp" >/dev/null
+  [ "$ssh_port" = 22 ] || ufw allow 22/tcp >/dev/null
+  local site; site=$(env_get MODEL_SITE)
+  if [[ "$site" == :* ]]; then
+    local ip; for ip in $(env_get MODEL_ALLOWED_IPS | tr ',' ' '); do
+      ufw allow from "$ip" to any port "$PORT" proto tcp >/dev/null
+    done
+  else
+    # A domain needs 80/443 open for the certificate; the API key still guards every request.
+    ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null
+  fi
+  ufw --force enable >/dev/null
+}
+
+wait_ollama() {
+  local t=0
+  until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q ollama)" 2>/dev/null)" = healthy ]; do
+    [ $t -lt 300 ] || { dc logs --tail 40 ollama; die "Ollama did not start"; }
+    sleep 5; t=$((t + 5))
+  done
+}
+
+# ── commands ─────────────────────────────────────────────────────────────────────────────────────────────────────
+cmd_install() {
+  need_root install
+  [ -f "$MH_HOME/compose.yml" ] || die "files missing in $MH_HOME (run: install.sh --model-host)"
+  install_docker
+  touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  if setup_gpu; then env_set MODEL_GPU 1; log "GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1) ($(gpu_vram_gb) GB)"; else env_set MODEL_GPU 0; fi
+
+  [ -n "$(env_get MODEL_API_KEY)" ] || env_set MODEL_API_KEY "$(openssl rand -hex 24)"
+
+  local domain="${RAG_MODELHOST_DOMAIN:-}"
+  if [ -z "$domain" ] && tty_ok; then
+    echo; echo "${B}How do app VMs reach this Model host?${N}"
+    echo "  Leave empty for a private network (plain HTTP on port $PORT, limited to the app VM addresses)."
+    echo "  Or enter a domain name pointing here for HTTPS (needed when traffic crosses the internet)."
+    read -r -p "Domain (optional): " domain </dev/tty || true
+  fi
+  if [ -n "$domain" ]; then env_set MODEL_SITE "$domain"; else env_set MODEL_SITE ":$PORT"; fi
+
+  if [ -z "$domain" ]; then
+    local ips="${RAG_APP_IPS:-$(env_get MODEL_ALLOWED_IPS)}"
+    ask ips "Private IP address(es) of the app VM(s), comma-separated" ""
+    [ -n "$ips" ] || die "at least one app VM IP is required (RAG_APP_IPS)"
+    env_set MODEL_ALLOWED_IPS "$ips"
+  fi
+  firewall
+
+  log "Starting Ollama and the gateway"
+  dc pull -q
+  dc up -d --remove-orphans
+  wait_ollama
+
+  local chat="${RAG_MODELHOST_CHAT_MODEL:-}" embed="${RAG_MODELHOST_EMBED_MODEL:-}"
+  echo; echo "Pick models from https://ollama.com/library (you can add or change them later with ragctl-models pull)."
+  ask chat "Chat model" "$(default_chat_model)"
+  ask embed "Embedding model" "bge-m3"
+  env_set MODEL_CHAT "$chat"; env_set MODEL_EMBED "$embed"
+  log "Downloading $chat and $embed (this can take a while)"
+  ollama pull "$chat"
+  ollama pull "$embed"
+
+  cmd_test
+  print_connection
+}
+
+print_connection() {
+  echo
+  echo "${G}${B}Model host ready.${N} On the app VM, choose \"My own Model host\" and enter:"
+  echo "  Endpoint:         ${B}$(endpoint)${N}"
+  echo "  API key:          ${B}$(env_get MODEL_API_KEY)${N}"
+  echo "  Chat model:       ${B}$(env_get MODEL_CHAT)${N}"
+  echo "  Embedding model:  ${B}$(env_get MODEL_EMBED)${N}"
+  echo "Unattended app install: RAG_CHAT_SOURCE=modelhost RAG_CHAT_URL=$(endpoint) RAG_CHAT_API_KEY=... RAG_CHAT_MODEL=$(env_get MODEL_CHAT)"
+  echo "                        RAG_EMBED_SOURCE=same RAG_EMBED_MODEL=$(env_get MODEL_EMBED)"
+}
+
+# Goes through the gateway exactly as the app VM will (key check included).
+cmd_test() {
+  need_installed
+  local site base key chat embed
+  site=$(env_get MODEL_SITE); key=$(env_get MODEL_API_KEY); chat=$(env_get MODEL_CHAT); embed=$(env_get MODEL_EMBED)
+  if [[ "$site" == :* ]]; then base="http://127.0.0.1$site/v1"; else base="https://$site/v1"; fi
+  log "Testing $base"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/models")" = 401 ] || die "the gateway does not reject requests without the key"
+  curl -fsS --max-time 300 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$chat\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with: pong\"}],\"max_tokens\":8}" \
+    "$base/chat/completions" >/dev/null || die "chat with $chat failed"
+  log "  chat ($chat): ok"
+  local dim
+  dim=$(curl -fsS --max-time 120 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$embed\",\"input\":[\"probe\"]}" "$base/embeddings" |
+    python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))') || die "embeddings with $embed failed"
+  log "  embeddings ($embed): ok, $dim dimensions"
+}
+
+cmd_status() {
+  need_installed
+  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  if [ "$(env_get MODEL_GPU)" = 1 ]; then echo; nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv; fi
+  echo; echo "${B}Loaded models${N}"; ollama ps
+  echo; echo "${B}Endpoint${N} $(endpoint)   ${B}Allowed app VMs${N} $(env_get MODEL_ALLOWED_IPS)"
+}
+
+cmd_key() {
+  need_installed
+  if [ "${1:-}" = --rotate ]; then
+    need_root key
+    env_set MODEL_API_KEY "$(openssl rand -hex 24)"
+    dc up -d gateway
+    warn "Key rotated. On each app VM run: sudo ragctl models set-chat (and set-embeddings) with the new key."
+  fi
+  env_get MODEL_API_KEY
+}
+
+cmd_allow() {
+  need_root allow; need_installed
+  local ip=${1:?usage: ragctl-models allow <ip>} cur
+  cur=$(env_get MODEL_ALLOWED_IPS)
+  env_set MODEL_ALLOWED_IPS "${cur:+$cur,}$ip"
+  firewall
+  log "$ip may now reach port $PORT"
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  if [ "${1:-}" = --purge ]; then
+    confirm "Delete the containers AND all downloaded models?" || die "cancelled"
+    dc down -v --remove-orphans || true
+    rm -rf "$MH_HOME"
+  else
+    confirm "Stop and remove the containers (models are kept)?" || die "cancelled"
+    dc down --remove-orphans || true
+  fi
+  rm -f /usr/local/bin/ragctl-models
+  log "Uninstalled"
+}
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    install) cmd_install "$@" ;;
+    status) cmd_status ;;
+    pull) need_root pull; need_installed; ollama pull "${1:?usage: ragctl-models pull <model>}" ;;
+    rm) need_root rm; need_installed; ollama rm "${1:?usage: ragctl-models rm <model>}" ;;
+    list) need_installed; ollama list ;;
+    allow) cmd_allow "$@" ;;
+    key) cmd_key "$@" ;;
+    test) cmd_test ;;
+    logs) need_installed; dc logs -f --tail 200 "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"

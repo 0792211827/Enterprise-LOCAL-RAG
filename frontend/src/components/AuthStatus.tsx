@@ -4,7 +4,7 @@ import { LogOut } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Chip, Icon } from "@/components/ui";
 import { authApi } from "@/lib/api/resources";
-import { AUTH_MODE, onApiReachability, onAuthRequired } from "@/lib/auth";
+import { authMode, onApiReachability, onAuthRequired } from "@/lib/auth";
 
 /** Who the API thinks you are, from /auth/me, with sign-out when the app signs people in itself. */
 export function CallerBadge({
@@ -74,7 +74,7 @@ export function AuthBanner({ onSignIn }: { onSignIn?: () => void }) {
   if (!required) return null;
 
   const action =
-    AUTH_MODE === "oidc" && onSignIn ? (
+    authMode() === "oidc" && onSignIn ? (
       <button className="btn btn-secondary btn-sm" onClick={onSignIn}>
         Sign in again
       </button>
@@ -87,8 +87,8 @@ export function AuthBanner({ onSignIn }: { onSignIn?: () => void }) {
   return (
     <div role="alert" className="mb-4 flex items-center justify-between gap-4 rounded-panel border border-clay/30 bg-clay-soft px-4 py-3 text-sm text-fg">
       <span>
-        {AUTH_MODE === "none"
-          ? "The API requires authentication, but this UI was built with NEXT_PUBLIC_AUTH_MODE=none."
+        {authMode() === "none"
+          ? "The API requires authentication, but this UI is set to RAG_PUBLIC_AUTH_MODE=none."
           : "Your session is missing or has expired."}
       </span>
       {action}

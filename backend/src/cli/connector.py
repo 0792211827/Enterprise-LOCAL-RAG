@@ -61,9 +61,9 @@ def build_sync() -> tuple[ConnectorSync, Any]:
 
 def _guard(sync: ConnectorSync) -> Optional[str]:
     """Why ingestion must not run, as the API refuses it: an index whose vectors disagree with configuration."""
-    from src.services.opensearch.dimension_guard import check_index_dimension
+    from src.services.opensearch.dimension_guard import check_index_embeddings
 
-    return check_index_dimension(sync.opensearch, sync.settings.embedding.dimension)
+    return check_index_embeddings(sync.opensearch, sync.settings.embedding).ingestion_refusal
 
 
 def _names(sync: ConnectorSync) -> list[str]:

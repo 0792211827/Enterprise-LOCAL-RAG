@@ -99,6 +99,10 @@ async def retrieve(
         rerank_in_play = reranker is not None and from_ == 0
         fetch_size = max(size, reranker.candidates) if rerank_in_play else size
 
+        if mode != RetrievalMode.BM25.value and getattr(opensearch, "vector_search_enabled", True) is False:
+            # The index holds another embedding model's vectors (see dimension_guard): keywords only, and no query
+            # vector is computed for nothing.
+            mode = RetrievalMode.BM25.value
         if mode != RetrievalMode.BM25.value and query_embedding is None:
             try:
                 query_embedding = await embeddings.embed_query(query)

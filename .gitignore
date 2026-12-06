@@ -152,9 +152,6 @@ CLAUDE.md
 # MacOS
 .DS_Store
 
-# Docker
-.dockerignore
-
 # OpenSearch
 opensearch_data/
 
