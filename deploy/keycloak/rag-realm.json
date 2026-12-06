@@ -33,6 +33,7 @@
       "firstName": "Platform",
       "lastName": "Admin",
       "credentials": [{ "type": "password", "value": "${RAG_FIRST_ADMIN_PASSWORD}", "temporary": true }],
+      "requiredActions": ["UPDATE_PASSWORD"],
       "groups": ["rag-admins"]
     }
   ],

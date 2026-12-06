@@ -194,7 +194,7 @@ Telemetry adds about 500 MB. If the API is restarted for running out of memory (
 
 ## 9. Smoke-testing the stack (maintainers)
 
-Before tagging a release, or after changing anything in `deploy/`, run the production stack smoke test from a checkout. It needs Docker with the compose plugin, `curl`, `python3` and `openssl`, plus about 6 GB of free Docker memory. It does not need a real model.
+Before tagging a release, or after changing anything in `deploy/`, run the production stack smoke test from a checkout. It needs Docker with the compose plugin, `curl`, `python3` and `openssl`, plus about 6 GB of free Docker memory. It does not need a real model. The browser login uses the frontend's Playwright, so install it once: `cd frontend && npm ci && npx playwright install chromium`.
 
 ```bash
 make smoke-prod                                   # or: deploy/smoke/run.sh
@@ -210,9 +210,10 @@ The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`.
 - `/health` answers 200 with status `ok` and does not list Ollama;
 - `/api` without a token answers 401;
 - OIDC discovery shows the public issuer;
-- after a Keycloak restart, the realm import is skipped and the first Admin still exists, unchanged.
+- after a Keycloak restart, the realm import is skipped and the first Admin still exists, unchanged;
+- in a browser (`deploy/smoke/login.spec.ts`), the first Admin signs in through Keycloak, is made to replace the temporary password without being stopped at a profile form, and reaches the Admin surface; an End user, created by the script in `rag-users`, lands on chat, sees nothing of the Admin surface and gets 403 from an Admin API; and every API call the UI makes after sign-in succeeds, with no 401 or CORS error. The browser ignores the internal certificate.
 
-HTTPS is checked against Caddy's own root certificate rather than with certificate checks turned off, so the certificate must be valid for the IP address. Each check prints `PASS` or `FAIL`. The script exits 1 if any check fails, and then prints the service logs. Whatever the outcome, it removes its containers, volumes and temporary directory. It leaves the images in place for `SMOKE_SKIP_BUILD=1`.
+HTTPS is checked against Caddy's own root certificate rather than with certificate checks turned off, so the certificate must be valid for the IP address. Each check prints `PASS` or `FAIL`. The script exits 1 if any check fails, and then prints the service logs (and, for the browser login, Playwright's output and the page it last saw). Whatever the outcome, it removes its containers, volumes and temporary directory. It leaves the images in place for `SMOKE_SKIP_BUILD=1`.
 
 | Variable | Default | Meaning |
 |---|---|---|

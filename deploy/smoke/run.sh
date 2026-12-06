@@ -16,6 +16,8 @@
 #   SMOKE_HTTPS_PORT       host port for Caddy's HTTPS listener (default 8443)
 #   SMOKE_TIMEOUT          seconds to wait for the stack to become healthy (default 900)
 #
+# The browser login runs the frontend's Playwright (frontend/node_modules, plus `npx playwright install chromium`).
+#
 # Exit status: 0 when every check passes, 1 otherwise.
 set -Eeuo pipefail
 
@@ -90,6 +92,8 @@ wait_healthy() {
 # ── preflight ────────────────────────────────────────────────────────────────────────────────────────────────────
 for tool in docker curl python3 openssl; do command -v "$tool" >/dev/null || die "$tool is required"; done
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is required"
+PLAYWRIGHT="$REPO/frontend/node_modules/.bin/playwright"
+[ -x "$PLAYWRIGHT" ] || die "Playwright is required for the browser login: (cd frontend && npm ci && npx playwright install chromium)"
 
 # ── images ───────────────────────────────────────────────────────────────────────────────────────────────────────
 if [ "${SMOKE_SKIP_BUILD:-0}" = 1 ]; then
@@ -244,13 +248,18 @@ else
 fi
 
 # Keycloak keeps its users in Postgres; a restart must skip the realm import and keep the first Admin as is.
-first_admin_id() {
-  local code token
+# Prints a Keycloak admin access token from the master realm, or `token:<HTTP status>` and returns 1.
+admin_token() {
+  local code
   code=$(http /idp/realms/master/protocol/openid-connect/token \
     --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
     --data-urlencode "username=$KC_ADMIN" --data-urlencode "password=$KC_ADMIN_PASSWORD")
-  [ "$code" = 200 ] || { echo "token:$code"; return; }
-  token=$(body_eval 'j["access_token"]')
+  [ "$code" = 200 ] || { echo "token:$code"; return 1; }
+  body_eval 'j["access_token"]'
+}
+first_admin_id() {
+  local code token
+  token=$(admin_token) || { echo "$token"; return; }
   code=$(http "/idp/admin/realms/rag/users?username=$FIRST_ADMIN&exact=true" -H "Authorization: Bearer $token")
   [ "$code" = 200 ] || { echo "users:$code"; return; }
   body_eval 'j[0]["id"] if j else "missing"'
@@ -277,6 +286,29 @@ if [[ "$before" =~ ^[0-9a-f-]{36}$ ]]; then
   fi
 else
   fail "the first Admin exists in realm rag" "$before"
+fi
+
+# Browser login (deploy/smoke/login.spec.ts): the first Admin through the temporary-password change to the Admin
+# surface, and an End user, created here in group rag-users, to chat only.
+END_USER=smoke-user END_USER_PASSWORD="$(secret 8)-Rag1"
+user_json=$(python3 -c 'import json,sys; print(json.dumps({"username": sys.argv[1], "email": sys.argv[1] + "@rag.local",
+  "firstName": "Smoke", "lastName": "User", "enabled": True, "emailVerified": True, "groups": ["rag-users"],
+  "credentials": [{"type": "password", "value": sys.argv[2], "temporary": False}]}))' "$END_USER" "$END_USER_PASSWORD")
+if ! token=$(admin_token); then
+  fail "create an End user in realm rag" "$token"
+elif code=$(http /idp/admin/realms/rag/users -X POST -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' --data "$user_json") && [ "$code" != 201 ]; then
+  fail "create an End user in realm rag" "got $code $(head -c 300 "$BODY")"
+elif SMOKE_URL=$URL SMOKE_PW_OUTPUT="$WORK/playwright" \
+  SMOKE_ADMIN_USER=$FIRST_ADMIN SMOKE_ADMIN_PASSWORD=$FIRST_ADMIN_PASSWORD SMOKE_ADMIN_NEW_PASSWORD="$(secret 8)-Rag2" \
+  SMOKE_USER=$END_USER SMOKE_USER_PASSWORD=$END_USER_PASSWORD NODE_PATH="$REPO/frontend/node_modules" \
+  "$PLAYWRIGHT" test --config "$REPO/deploy/smoke/playwright.config.ts" >"$WORK/playwright.log" 2>&1; then
+  pass "browser login: the first Admin reaches the Admin surface, an End user lands on chat only, API calls succeed"
+else
+  fail "browser login" "Playwright output follows"
+  sed 's/^/    /' "$WORK/playwright.log"
+  # The page as the browser last saw it; the traces go with $WORK at teardown unless SMOKE_KEEP=1.
+  find "$WORK/playwright" -name error-context.md -exec sed 's/^/    /' {} \; 2>/dev/null || true
 fi
 
 if [ "${SMOKE_ALL_PROFILES:-0}" = 1 ]; then
