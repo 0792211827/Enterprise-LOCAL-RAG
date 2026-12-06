@@ -145,7 +145,11 @@ All operations go through `ragctl`. It is installed at `/usr/local/bin/ragctl`; 
 
 **Changing the embedding model** changes what every stored vector means. Until the re-index finishes, search falls back to keyword matching and uploads are refused. On a large corpus with a cloud vendor, the re-index also costs money. Changing the chat model is instant.
 
-**Backups** contain the database (including Keycloak's), the search index snapshot, uploaded files and the settings. They are encrypted with the key in `/opt/enterprise-rag/backup.key`. To also copy each backup to S3-compatible storage, set these with `ragctl config set`:
+**Backups** are one encrypted file each, holding the database and Keycloak's database (so users come back too), a snapshot of the search index (nothing is embedded again on restore), the uploaded files, the settings (`.env`) and the version. They are encrypted with the key in `/opt/enterprise-rag/backup.key`. The daily job keeps the newest 7; `ragctl backup --keep N` keeps N.
+
+**Restoring** replaces all data and settings with the backup's, except this host's database password and its `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, if set. It first decrypts the backup, so a wrong key stops it with `cannot decrypt` before anything is changed. The previous settings are kept as `.env.before-restore`. Caddy's certificates are not in the backup: a domain install gets a new one automatically, and an IP install gets a new self-signed one, which browsers warn about once more.
+
+To also copy each backup to S3-compatible storage, set these with `ragctl config set`:
 
 - `RAG_BACKUP_S3_BUCKET`
 - `RAG_BACKUP_S3_ENDPOINT`
@@ -202,7 +206,7 @@ SMOKE_SKIP_BUILD=1 deploy/smoke/run.sh            # reuse the images built by th
 SMOKE_ALL_PROFILES=1 deploy/smoke/run.sh          # also start the Connector and Telemetry, and require every service healthy
 ```
 
-The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`. It then starts `deploy/compose.yml` under a throwaway project name (`rag-smoke-<timestamp>`) as an IP install on `https://127.0.0.1:8443`, with `tls internal` and the bundled Keycloak. The Inference endpoint is a stub OpenAI-compatible server (`deploy/smoke/inference_stub.py`) that answers chat and embeddings. Through Caddy, the script checks that:
+The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`. It then starts `deploy/compose.yml` under a throwaway project name (`rag-smoke-<timestamp>`) as an IP install on `https://127.0.0.1:8443`, with `tls internal` and the bundled Keycloak. Its `.env` is written mostly by `ragctl`'s own install steps (secrets, Keycloak, models and features), so those cannot drift apart. The Inference endpoint is a stub OpenAI-compatible server (`deploy/smoke/inference_stub.py`) that answers chat and embeddings. Through Caddy, the script checks that:
 
 - the stub Inference endpoint passes the same endpoint check the installer runs;
 - HTTP redirects to HTTPS;
@@ -211,7 +215,14 @@ The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`.
 - `/api` without a token answers 401;
 - OIDC discovery shows the public issuer;
 - after a Keycloak restart, the realm import is skipped and the first Admin still exists, unchanged;
-- in a browser (`deploy/smoke/login.spec.ts`), the first Admin signs in through Keycloak, is made to replace the temporary password without being stopped at a profile form, and reaches the Admin surface; an End user, created by the script in `rag-users`, lands on chat, sees nothing of the Admin surface and gets 403 from an Admin API; and every API call the UI makes after sign-in succeeds, with no 401 or CORS error. The browser ignores the internal certificate.
+- in a browser (`deploy/smoke/login.spec.ts`), the first Admin signs in through Keycloak, is made to replace the temporary password without being stopped at a profile form, and reaches the Admin surface; an End user, created by the script in `rag-users`, lands on chat, sees nothing of the Admin surface and gets 403 from an Admin API; and every API call the UI makes after sign-in succeeds, with no 401 or CORS error. The browser ignores the internal certificate;
+- backup and restore, driven by this checkout's `ragctl` (`RAG_HOME` is the test's directory; its `.env` names the project and the compose overlay through `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`):
+  - a Knowledge Base, an ingested Document and an Application seeded through the API answer a search;
+  - `ragctl` writes the daily cron job, and the command it runs, `ragctl backup --keep 7`, leaves 7 backups when 8 older ones (with simulated dates) were there;
+  - the backup is one encrypted file holding both databases, the search snapshot, uploads, `.env` and `VERSION`;
+  - restoring with the wrong key fails clearly and changes nothing;
+  - `ragctl restore` in place, after the Document was deleted and with OpenSearch set to refuse wildcard deletes (`action.destructive_requires_name`), brings back the same Knowledge Base, Document and chunks, Application, search results, uploaded file and Keycloak users;
+  - so does `ragctl restore` after every container and volume has been removed.
 
 HTTPS is checked against Caddy's own root certificate rather than with certificate checks turned off, so the certificate must be valid for the IP address. Each check prints `PASS` or `FAIL`. The script exits 1 if any check fails, and then prints the service logs (and, for the browser login, Playwright's output and the page it last saw). Whatever the outcome, it removes its containers, volumes and temporary directory. It leaves the images in place for `SMOKE_SKIP_BUILD=1`.
 

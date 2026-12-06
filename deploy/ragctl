@@ -20,10 +20,10 @@ set -Eeuo pipefail
 RAG_HOME="${RAG_HOME:-/opt/enterprise-rag}"
 BACKUP_DIR="${RAG_BACKUP_DIR:-/var/backups/enterprise-rag}"
 REPO="${RAG_REPO:-0792211827/Enterprise-LOCAL-RAG}"
-PROJECT="enterprise-rag"
 ENV_FILE="$RAG_HOME/.env"
 KEY_FILE="$RAG_HOME/backup.key"
 CREDS_FILE="$RAG_HOME/credentials.txt"
+CRON_FILE="${RAG_CRON_FILE:-/etc/cron.d/enterprise-rag}"
 NONINTERACTIVE="${RAG_NONINTERACTIVE:-0}"
 
 # ── output ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -33,7 +33,8 @@ warn() { printf '%sWARNING:%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '%sERROR:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 trap 'die "command failed (line $LINENO): $BASH_COMMAND"' ERR
 
-need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo ragctl $*)"; }
+# RAG_ALLOW_NONROOT=1 is for the smoke test (deploy/smoke/run.sh), whose RAG_HOME and backups are not system paths.
+need_root() { [ "$(id -u)" -eq 0 ] || [ "${RAG_ALLOW_NONROOT:-0}" = 1 ] || die "run as root (sudo ragctl $*)"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 tty_ok() { [ "$NONINTERACTIVE" != "1" ] && { [ -t 0 ] || [ -r /dev/tty ]; }; }
 
@@ -76,7 +77,16 @@ env_set() {
   cat "$tmp" >"$ENV_FILE"; rm -f "$tmp"
 }
 
-dc() { docker compose --project-directory "$RAG_HOME" -p "$PROJECT" -f "$RAG_HOME/compose.yml" --env-file "$ENV_FILE" "$@"; }
+# The project name and compose files come from .env, as plain `docker compose` would take them: an installation
+# leaves both unset (enterprise-rag, compose.yml); the smoke test layers its overlay this way.
+project() { local p; p=$(env_get COMPOSE_PROJECT_NAME); echo "${p:-enterprise-rag}"; }
+dc() {
+  local files f args=()
+  files=$(env_get COMPOSE_FILE)
+  IFS=: read -ra files <<<"${files:-compose.yml}"
+  for f in "${files[@]}"; do args+=(-f "$RAG_HOME/$f"); done
+  docker compose --project-directory "$RAG_HOME" -p "$(project)" "${args[@]}" --env-file "$ENV_FILE" "$@"
+}
 installed() { [ -f "$ENV_FILE" ] && [ -f "$RAG_HOME/compose.yml" ]; }
 need_installed() { installed || die "not installed in $RAG_HOME; run: sudo ragctl install"; }
 
@@ -152,7 +162,7 @@ url_host() { python3 -c 'import sys,urllib.parse as u; p=u.urlsplit(sys.argv[1])
 choose_endpoint() {
   local kind=$1 label src
   [ "$kind" = chat ] && label="chat (LLM)" || label="embeddings"
-  local pre="RAG_${kind^^}"
+  local pre; pre="RAG_$(printf %s "$kind" | tr "[:lower:]" "[:upper:]")"
   # Unattended: RAG_CHAT_SOURCE / RAG_CHAT_URL / RAG_CHAT_API_KEY / RAG_CHAT_MODEL (same with RAG_EMBED_*).
   local v_src="${pre}_SOURCE" v_url="${pre}_URL" v_key="${pre}_API_KEY" v_model="${pre}_MODEL"
   src="${!v_src:-}"
@@ -193,7 +203,7 @@ choose_endpoint() {
     modelhost) [ "$kind" = embed ] && def_model="bge-m3" ;;
   esac
   EP_MODEL="${!v_model:-}"
-  ask EP_MODEL "${label^} model name" "$def_model"
+  ask EP_MODEL "$(printf %s "${label:0:1}" | tr "[:lower:]" "[:upper:]")${label:1} model name" "$def_model"
   [ -n "$EP_MODEL" ] || die "a model name is required"
 }
 
@@ -201,7 +211,7 @@ choose_endpoint() {
 probe_embedding_dimension() {
   local url=$1 key=$2 model=$3
   local auth=(); [ -n "$key" ] && auth=(-H "Authorization: Bearer $key")
-  curl -fsS --max-time 60 "${auth[@]}" -H 'Content-Type: application/json' \
+  curl -fsS --max-time 60 ${auth[@]+"${auth[@]}"} -H 'Content-Type: application/json' \
     -d "{\"model\": \"$model\", \"input\": [\"dimension probe\"]}" "$url/embeddings" |
     python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
 }
@@ -237,6 +247,22 @@ configure_models() {
 check_endpoints() {
   log "Checking the model endpoints"
   api_py -m src.cli.check_endpoints
+}
+
+# ── core settings ───────────────────────────────────────────────────────────────────────────────────────────────
+# Version, image registry, generated secrets and the backup key. Never regenerates a secret that is already set.
+configure_core() {
+  if [ -z "$(env_get RAG_VERSION)" ]; then
+    local ver; ver="${RAG_VERSION:-$(cat "$RAG_HOME/VERSION" 2>/dev/null || true)}"
+    [ -n "$ver" ] || die "no version known; run the installer (install.sh), which records it in $RAG_HOME/VERSION"
+    env_set RAG_VERSION "$ver"
+  fi
+  [ -n "$(env_get RAG_IMAGE_REGISTRY)" ] || env_set RAG_IMAGE_REGISTRY "${RAG_IMAGE_REGISTRY:-ghcr.io/0792211827}"
+  [ -n "$(env_get POSTGRES_PASSWORD)" ] || env_set POSTGRES_PASSWORD "$(secret)"
+  [ -n "$(env_get REDIS_PASSWORD)" ] || env_set REDIS_PASSWORD "$(secret)"
+  [ -f "$KEY_FILE" ] || { secret 32 >"$KEY_FILE"; chmod 600 "$KEY_FILE"; }
+  env_set ENVIRONMENT production
+  env_set DEBUG false
 }
 
 # ── identity provider ────────────────────────────────────────────────────────────────────────────────────────────
@@ -365,7 +391,7 @@ public_check() {
 }
 
 install_cron() {
-  cat >/etc/cron.d/enterprise-rag <<EOF
+  cat >"$CRON_FILE" <<EOF
 # Daily encrypted backup of Enterprise Local RAG (keeps ${RAG_BACKUP_KEEP:-7}).
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -397,17 +423,7 @@ cmd_install() {
   fi
   env_set RAG_PUBLIC_URL "https://$RAG_ADDRESS"
 
-  if [ -z "$(env_get RAG_VERSION)" ]; then
-    local ver; ver="${RAG_VERSION:-$(cat "$RAG_HOME/VERSION" 2>/dev/null || true)}"
-    [ -n "$ver" ] || die "no version known; run the installer (install.sh), which records it in $RAG_HOME/VERSION"
-    env_set RAG_VERSION "$ver"
-  fi
-  [ -n "$(env_get RAG_IMAGE_REGISTRY)" ] || env_set RAG_IMAGE_REGISTRY "${RAG_IMAGE_REGISTRY:-ghcr.io/0792211827}"
-  [ -n "$(env_get POSTGRES_PASSWORD)" ] || env_set POSTGRES_PASSWORD "$(secret)"
-  [ -n "$(env_get REDIS_PASSWORD)" ] || env_set REDIS_PASSWORD "$(secret)"
-  [ -f "$KEY_FILE" ] || { secret 32 >"$KEY_FILE"; chmod 600 "$KEY_FILE"; }
-  env_set ENVIRONMENT production
-  env_set DEBUG false
+  configure_core
 
   # Sizing: 4 GB hosts parse one Document at a time; bigger hosts get more headroom.
   if [ "$(mem_mb)" -ge 7500 ]; then
@@ -528,12 +544,30 @@ cmd_upgrade() {
 }
 
 # ── backup / restore ─────────────────────────────────────────────────────────────────────────────────────────────
-vol() { echo "${PROJECT}_$1"; }
+vol() { echo "$(project)_$1"; }
 # tar a named volume to stdout / restore it from stdin, using an image already on the host.
 vol_tar()   { docker run --rm -v "$(vol "$1")":/v:ro --entrypoint tar redis:7.4-alpine -C /v -cf - .; }
 vol_untar() { docker run --rm -i -v "$(vol "$1")":/v --entrypoint sh redis:7.4-alpine -c 'rm -rf /v/..?* /v/.[!.]* /v/* ; tar -C /v -xf -'; }
 
 os_api() { dc exec -T opensearch curl -fsS -H 'Content-Type: application/json' -X "$1" "http://localhost:9200$2" ${3:+-d "$3"}; }
+OS_REPO_BODY='{"type":"fs","settings":{"location":"/usr/share/opensearch/snapshots"}}'
+# Register the snapshot repository. Its volume is created root-owned (the image has no such directory), and a
+# restore unpacks files into it as root, so hand it to the opensearch user first.
+os_register_repo() {
+  dc exec -T -u 0 opensearch chown -R opensearch:opensearch /usr/share/opensearch/snapshots &&
+    os_api PUT /_snapshot/rag-backup "$OS_REPO_BODY" >/dev/null
+}
+
+# Delete every non-system index by name. Wildcard and _all deletes are refused when the cluster sets
+# action.destructive_requires_name, and would also reach system indices.
+os_delete_indices() {
+  local idx
+  for idx in $(os_api GET '/_cat/indices?h=index&expand_wildcards=open,closed' | tr -d '\r'); do
+    case $idx in .*) continue ;; esac
+    os_api DELETE "/$idx" >/dev/null || return 1
+  done
+  [ -z "$(os_api GET '/_cat/indices?h=index&expand_wildcards=open,closed' | tr -d '\r' | grep -v '^\.' || true)" ]
+}
 
 cmd_backup() {
   need_root backup; need_installed
@@ -549,7 +583,7 @@ cmd_backup() {
   fi
 
   # OpenSearch: one fresh snapshot (no re-embedding needed on restore).
-  os_api PUT /_snapshot/rag-backup '{"type":"fs","settings":{"location":"/usr/share/opensearch/snapshots"}}' >/dev/null
+  os_register_repo || die "OpenSearch cannot use its snapshot directory"
   local old; for old in $(os_api GET '/_cat/snapshots/rag-backup?h=id' | tr -d '\r'); do os_api DELETE "/_snapshot/rag-backup/$old" >/dev/null; done
   os_api PUT "/_snapshot/rag-backup/$name?wait_for_completion=true" '{"indices":"*,-.*","include_global_state":false}' >/dev/null
   vol_tar opensearch_snapshots >"$work/opensearch-snapshot.tar"
@@ -581,20 +615,39 @@ cmd_restore() {
   local file=${1:-}; shift || true
   for a in "$@"; do case $a in --yes|-y) RAG_YES=1 ;; esac; done
   [ -f "$file" ] || die "usage: ragctl restore <backup.tar.gz.enc>"
-  warn "This REPLACES all Documents, Knowledge Bases, Applications, users and settings with the backup's."
-  confirm "Restore $file?" || die "cancelled"
 
+  # Decrypt and check the archive before anything is touched: a wrong key changes nothing.
   local work; work=$(mktemp -d)
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$KEY_FILE" -in "$file" | tar -C "$work" -xzf - ||
-    die "cannot decrypt: is $KEY_FILE the key this backup was made with?"
+  if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$KEY_FILE" -in "$file" 2>/dev/null |
+    tar -C "$work" -xzf - 2>/dev/null; then
+    rm -rf "$work"
+    # The right key yields gzip's magic bytes even when the rest of the file is damaged.
+    # Only the first blocks are decrypted: openssl may not stop when its reader does.
+    if [ "$(head -c 64 "$file" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$KEY_FILE" 2>/dev/null |
+      od -An -tx1 | tr -d ' \n' | cut -c1-4)" = 1f8b ]; then
+      die "cannot unpack $file: it is damaged or incomplete, or the disk is full (nothing was changed)"
+    fi
+    die "cannot decrypt $file: $KEY_FILE is not the key this backup was made with (nothing was changed)"
+  fi
   local dir; dir=$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -n1)
+  local part
+  for part in rag_db.dump opensearch-snapshot.tar uploads.tar env VERSION; do
+    [ -f "$dir/$part" ] || { rm -rf "$work"; die "$file is incomplete (no $part); nothing was changed"; }
+  done
 
-  local pg_pw; pg_pw=$(env_get POSTGRES_PASSWORD)
+  warn "This REPLACES all Documents, Knowledge Bases, Applications, users and settings with the backup's."
+  confirm "Restore $file?" || { rm -rf "$work"; die "cancelled"; }
+
   local ver; ver=$(cat "$dir/VERSION")
-  # The backup's settings come back, but this host's database password stays (it is baked into the volume).
+  # The backup's settings come back, but this host's database password (baked into the volume) and how this
+  # host runs compose stay.
+  local keep_vars=(POSTGRES_PASSWORD COMPOSE_PROJECT_NAME COMPOSE_FILE) k kept=()
+  for k in "${keep_vars[@]}"; do kept+=("$(env_get "$k")"); done
   cp "$ENV_FILE" "$ENV_FILE.before-restore"
   cp "$dir/env" "$ENV_FILE"; chmod 600 "$ENV_FILE"
-  env_set POSTGRES_PASSWORD "$pg_pw"
+  for k in "${!keep_vars[@]}"; do
+    if [ -n "${kept[$k]}" ] || [ -n "$(env_get "${keep_vars[$k]}")" ]; then env_set "${keep_vars[$k]}" "${kept[$k]}"; fi
+  done
   if [ "$ver" != "$(cat "$RAG_HOME/VERSION" 2>/dev/null || true)" ] && [ "$(env_get RAG_IMAGE_REGISTRY)" != local ]; then
     fetch_bundle "$ver"; echo "$ver" >"$RAG_HOME/VERSION"
   fi
@@ -615,14 +668,20 @@ cmd_restore() {
   done
 
   log "Restoring the search index"
-  os_api DELETE '/_all' >/dev/null 2>&1 || os_api DELETE '/*,-.*' >/dev/null 2>&1 || true
+  os_delete_indices || die "could not delete the current search indices"
+  # Unregister the repository while its files are swapped, so OpenSearch reads the backup's afresh.
+  os_api DELETE /_snapshot/rag-backup >/dev/null 2>&1 || true
   vol_untar opensearch_snapshots <"$dir/opensearch-snapshot.tar"
-  os_api PUT /_snapshot/rag-backup '{"type":"fs","settings":{"location":"/usr/share/opensearch/snapshots"}}' >/dev/null
+  os_register_repo || die "OpenSearch cannot read the restored snapshot"
   local snap; snap=$(os_api GET '/_cat/snapshots/rag-backup?h=id' | tr -d '\r' | tail -n1)
+  [ -n "$snap" ] || die "the backup holds no search index snapshot"
   os_api POST "/_snapshot/rag-backup/$snap/_restore?wait_for_completion=true" \
-    '{"indices":"*,-.*","include_global_state":false,"include_aliases":true}' >/dev/null
+    '{"indices":"*,-.*","include_global_state":false,"include_aliases":true}' >/dev/null ||
+    die "restoring the search index snapshot $snap failed"
 
   log "Restoring uploaded files"
+  # Let compose create the uploads volume (after a wipe it is gone) so it carries compose's labels.
+  dc create --no-recreate api >/dev/null 2>&1 || true
   vol_untar rag_uploads <"$dir/uploads.tar"
   rm -rf "$work"
 
@@ -631,7 +690,7 @@ cmd_restore() {
   public_check
   log "Restored $(basename "$file") (version $ver). Previous settings saved as $ENV_FILE.before-restore"
   local url; url=$(env_get RAG_PUBLIC_URL)
-  [ "$(url_host "$url")" = "$(hostname -I | awk '{print $1}')" ] || [ -z "$url" ] ||
+  [ "$(url_host "$url")" = "$( (hostname -I 2>/dev/null || true) | awk '{print $1}')" ] || [ -z "$url" ] ||
     echo "If this host's address differs from $url: ragctl config set RAG_SITE_ADDRESS <new> (and RAG_PUBLIC_URL)."
 }
 
@@ -724,7 +783,7 @@ cmd_uninstall() {
     confirm "Stop and remove the containers (data is kept)?" || die "cancelled"
     dc --profile '*' down --remove-orphans || true
   fi
-  rm -f /etc/cron.d/enterprise-rag /usr/local/bin/ragctl
+  rm -f "$CRON_FILE" /usr/local/bin/ragctl
   log "Uninstalled${purge:+ }$([ $purge = 1 ] && echo '(data deleted)' || echo "(data kept; reinstall with install.sh)")"
 }
 
@@ -753,4 +812,5 @@ main() {
   esac
 }
 
-main "$@"
+# Sourcing (`. ragctl`) only defines the functions; the smoke test reuses them to lay out its .env.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

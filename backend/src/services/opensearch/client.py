@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from opensearchpy import OpenSearch, Transport
+from opensearchpy.exceptions import RequestError
 from src.config import Settings
 from src.services.telemetry import current_telemetry
 
@@ -228,7 +229,14 @@ class OpenSearchClient:
             if not self.client.indices.exists(index=self.index_name):
                 embedding = self.settings.embedding
                 meta = embedding_meta(embedding.model, embedding.dimension, embedding.provider)
-                self.client.indices.create(index=self.index_name, body=build_chunks_mapping(embedding.dimension, meta))
+                try:
+                    self.client.indices.create(index=self.index_name, body=build_chunks_mapping(embedding.dimension, meta))
+                except RequestError as e:
+                    # Another process (the API or the connector, both starting on a fresh volume) created it first.
+                    if e.error != "resource_already_exists_exception":
+                        raise
+                    logger.info(f"Hybrid index was created concurrently: {self.index_name}")
+                    return False
                 logger.info(f"Created hybrid index: {self.index_name}")
                 return True
 

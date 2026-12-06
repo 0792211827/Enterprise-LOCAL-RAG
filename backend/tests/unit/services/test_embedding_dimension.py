@@ -4,6 +4,8 @@ import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+from opensearchpy.exceptions import RequestError
 from src.config import Settings
 from src.services.opensearch.client import IndexEmbeddingIdentity, OpenSearchClient
 from src.services.opensearch.dimension_guard import check_index_embeddings
@@ -59,6 +61,26 @@ def test_a_new_index_records_the_configured_embedding_model(monkeypatch):
     client._create_hybrid_index()
     meta = client.client.indices.create.call_args.kwargs["body"]["mappings"]["_meta"]
     assert meta["embedding"]["model"] == "nomic-embed-text" and meta["embedding"]["dimension"] == 1024
+
+
+def test_an_index_created_concurrently_by_another_process_counts_as_existing():
+    # The API and the connector both run setup_indices on a fresh volume; the loser of the race must not crash.
+    client = OpenSearchClient(host="http://localhost:9200", settings=Settings())
+    client.client = MagicMock()
+    client.client.indices.exists.return_value = False
+    client.client.indices.create.side_effect = RequestError(
+        400, "resource_already_exists_exception", {"error": {"type": "resource_already_exists_exception"}}
+    )
+    assert client._create_hybrid_index() is False
+
+
+def test_other_index_creation_errors_still_raise():
+    client = OpenSearchClient(host="http://localhost:9200", settings=Settings())
+    client.client = MagicMock()
+    client.client.indices.exists.return_value = False
+    client.client.indices.create.side_effect = RequestError(400, "mapper_parsing_exception", {})
+    with pytest.raises(RequestError):
+        client._create_hybrid_index()
 
 
 def _opensearch(index_dimension, model="BAAI/bge-m3", labels=None):

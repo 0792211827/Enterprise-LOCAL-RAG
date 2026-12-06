@@ -3,8 +3,8 @@
 #
 # Builds the API and UI images from this checkout, starts deploy/compose.yml under a throwaway project name as an
 # IP install (RAG_SITE_ADDRESS=127.0.0.1, `tls internal`) with the bundled Keycloak and a stub OpenAI-compatible
-# Inference endpoint, checks it through Caddy the way an Operator would see it, then removes its containers and
-# volumes whatever happened.
+# Inference endpoint, checks it through Caddy the way an Operator would see it, runs a `ragctl backup` / `ragctl
+# restore` round trip (in place, then onto wiped volumes), then removes its containers and volumes whatever happened.
 #
 #   deploy/smoke/run.sh
 #
@@ -49,6 +49,8 @@ dc() {
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
+  # bash 3.2 reports 0 here after an unbound-variable abort, so only a run that reached the end counts as a pass.
+  [ "$status" -ne 0 ] || [ "${FINISHED:-0}" = 1 ] || status=1
   if [ "$status" -ne 0 ] && [ -f "$WORK/.env" ]; then
     log "Service state and recent logs"
     dc ps -a || true
@@ -108,68 +110,53 @@ else
   docker build -q -t "local/enterprise-local-rag-frontend:$TAG" "$REPO/frontend" >/dev/null
 fi
 
-# ── install files and .env, as `ragctl install` lays them out ────────────────────────────────────────────────────
+# ── install files and .env, written by ragctl's own functions as `ragctl install` would ────────────────────────
 cp "$REPO/deploy/compose.yml" "$REPO/deploy/Caddyfile" "$WORK/"
 cp -R "$REPO/deploy/keycloak" "$REPO/deploy/postgres-init" "$REPO/deploy/smoke" "$REPO/telemetry" "$WORK/"
-mkdir -p "$WORK/sources"
+BACKUPS="$WORK/backups"
+mkdir -p "$WORK/sources" "$BACKUPS"
 echo "$TAG" >"$WORK/VERSION"
 
+# ragctl from this checkout, driving the smoke install the way root drives /opt/enterprise-rag on a VM.
+RAGCTL_ENV=(RAG_HOME="$WORK" RAG_BACKUP_DIR="$BACKUPS" RAG_CRON_FILE="$WORK/cron.d-enterprise-rag"
+  RAG_ALLOW_NONROOT=1 RAG_NONINTERACTIVE=1)
+ragctl() { env "${RAGCTL_ENV[@]}" bash "$REPO/deploy/ragctl" "$@"; }
+# Runs ragctl's own functions (sourcing it defines them without running a command) in a subshell.
+ragctl_fn() {
+  (
+    export "${RAGCTL_ENV[@]}"
+    # shellcheck disable=SC1091  # ragctl itself; shellchecked on its own
+    . "$REPO/deploy/ragctl"
+    eval "$1"
+  )
+}
 secret() { openssl rand -hex "${1:-24}"; }
-KC_ADMIN=kcadmin KC_ADMIN_PASSWORD=$(secret 16)
-FIRST_ADMIN="admin" FIRST_ADMIN_PASSWORD="$(secret 8)-Rag1"
-profiles=keycloak
-[ "${SMOKE_ALL_PROFILES:-0}" = 1 ] && profiles=keycloak,connector,telemetry
-cat >"$WORK/.env" <<EOF
-RAG_SITE_ADDRESS=$ADDRESS
-RAG_TLS=internal
-RAG_PUBLIC_URL=$URL
-RAG_VERSION=$TAG
-RAG_IMAGE_REGISTRY=local
-POSTGRES_PASSWORD=$(secret)
-REDIS_PASSWORD=$(secret)
-ENVIRONMENT=production
-DEBUG=false
-INGESTION__CONCURRENCY=1
-COMPOSE_PROFILES=$profiles
-SMOKE_HTTP_PORT=$HTTP_PORT
-SMOKE_HTTPS_PORT=$HTTPS_PORT
-RAG_IDP=keycloak
-KEYCLOAK_ADMIN_USER=$KC_ADMIN
-KEYCLOAK_ADMIN_PASSWORD=$KC_ADMIN_PASSWORD
-RAG_FIRST_ADMIN_USER=$FIRST_ADMIN
-RAG_FIRST_ADMIN_PASSWORD=$FIRST_ADMIN_PASSWORD
-RAG_FIRST_ADMIN_EMAIL=admin@rag.local
-AUTH__MODE=jwt
-AUTH__ISSUER=$ISSUER
-AUTH__JWKS_URL=http://keycloak:8080/idp/realms/rag/protocol/openid-connect/certs
-AUTH__AUDIENCE=rag-api
-AUTH__ROLES_CLAIM=roles
-AUTH__GROUPS_CLAIM=groups
-AUTH__ADMIN_ROLES=rag-admin
-AUTH__QUERY_ROLES=rag-user
-AUTH__AUDITOR_ROLES=rag-auditor
-API_KEYS__ENFORCE=true
-RAG_PUBLIC_AUTH_MODE=oidc
-RAG_PUBLIC_OIDC_ISSUER=$ISSUER
-RAG_PUBLIC_OIDC_CLIENT_ID=rag-ui
-LLM__PROVIDER=openai-compatible
-LLM__ENDPOINT=http://inference:8080/v1
-LLM__API_KEY=
-LLM__MODEL=stub-chat
-EMBEDDING__PROVIDER=openai-compatible
-EMBEDDING__ENDPOINT=http://inference:8080/v1
-EMBEDDING__API_KEY=
-EMBEDDING__MODEL=stub-embed
-EMBEDDING__DIMENSION=384
-LLM__ALLOWED_ENDPOINT_HOSTS=inference
-EOF
+env_get() { sed -n "s/^$1=//p" "$WORK/.env" | tail -n1; }
+
+# The settings `ragctl install` asks for, then its own configure steps for the rest.
+{
+  echo "COMPOSE_PROJECT_NAME=$PROJECT"
+  echo "COMPOSE_FILE=compose.yml:smoke/compose.smoke.yml"
+  echo "RAG_SITE_ADDRESS=$ADDRESS"
+  echo "RAG_TLS=internal"
+  echo "RAG_PUBLIC_URL=$URL"
+  echo "RAG_IMAGE_REGISTRY=local"
+  echo "INGESTION__CONCURRENCY=1"
+  echo "SMOKE_HTTP_PORT=$HTTP_PORT"
+  echo "SMOKE_HTTPS_PORT=$HTTPS_PORT"
+} >"$WORK/.env"
+chmod 600 "$WORK/.env"
+RAG_VERSION=$TAG RAG_IDP=keycloak \
+  RAG_CHAT_SOURCE=openai-compatible RAG_CHAT_URL=http://inference:8080/v1 RAG_CHAT_MODEL=stub-chat \
+  RAG_EMBED_SOURCE=same RAG_EMBED_MODEL=stub-embed RAG_EMBED_DIMENSION=384 \
+  ragctl_fn 'configure_core; configure_idp; configure_models' >/dev/null
 if [ "${SMOKE_ALL_PROFILES:-0}" = 1 ]; then
-  cat >>"$WORK/.env" <<EOF
-OTEL__ENABLED=true
-GRAFANA_ADMIN_PASSWORD=$(secret 12)
-CONNECTOR_MOUNT_DIR=$WORK/sources
-EOF
+  echo "CONNECTOR_MOUNT_DIR=$WORK/sources" >>"$WORK/.env"
+  ragctl_fn 'enable_feature telemetry nostart; enable_feature connector nostart' >/dev/null
 fi
+KC_ADMIN=$(env_get KEYCLOAK_ADMIN_USER) KC_ADMIN_PASSWORD=$(env_get KEYCLOAK_ADMIN_PASSWORD)
+FIRST_ADMIN=$(env_get RAG_FIRST_ADMIN_USER) FIRST_ADMIN_PASSWORD=$(env_get RAG_FIRST_ADMIN_PASSWORD)
+profiles=$(env_get COMPOSE_PROFILES)
 
 # ── start ────────────────────────────────────────────────────────────────────────────────────────────────────────
 log "Starting $PROJECT ($profiles) at $URL"
@@ -180,11 +167,16 @@ fi
 
 # Caddy's internal CA signed the site certificate; trusting it (rather than curl -k) proves the certificate is
 # valid for the IP address an Operator browses to.
-for _ in $(seq 1 20); do
-  dc exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$CA" 2>/dev/null && [ -s "$CA" ] && break
-  sleep 2
-done
-[ -s "$CA" ] || die "Caddy's internal root certificate did not appear"
+# A restore onto wiped volumes starts Caddy with a new CA, so this runs again then.
+fetch_ca() {
+  rm -f "$CA"
+  for _ in $(seq 1 20); do
+    dc exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$CA" 2>/dev/null && [ -s "$CA" ] && return 0
+    sleep 2
+  done
+  return 1
+}
+fetch_ca || die "Caddy's internal root certificate did not appear"
 
 # ── checks ───────────────────────────────────────────────────────────────────────────────────────────────────────
 log "Checks"
@@ -311,6 +303,204 @@ else
   find "$WORK/playwright" -name error-context.md -exec sed 's/^/    /' {} \; 2>/dev/null || true
 fi
 
+# ── backup and restore round trip (ragctl backup / restore) ──────────────────────────────────────────────────────
+# Seeds a Knowledge Base, an ingested Document and an Application through the API, backs up with `ragctl backup`
+# as the daily cron runs it, then restores twice: in place over changed data (with OpenSearch refusing wildcard
+# deletes), and onto a stack whose volumes were all wiped. Each restore must bring back the same state.
+log "Backup and restore round trip"
+
+SEED_USER=smoke-admin SEED_PASSWORD="$(secret 8)-Rag1"
+FACT="The smoke-test lighthouse keeper is named Wilhelmina Quartz."
+QUERY='{"query": "Who is the smoke-test lighthouse keeper?"}'
+KB_ID="" DOC_ID="" APP_ID="" TOKEN=""
+
+WHY=""
+why() { WHY=$*; return 1; }
+
+# Keycloak admin API (realm rag) through Caddy: METHOD PATH [JSON]. Prints the status code; the body is in $BODY.
+kc_admin() {
+  local token
+  token=$(admin_token) || { echo "$token"; return; }
+  http "/idp/admin/realms/rag$2" -X "$1" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' ${3:+--data "$3"}
+}
+# A token for $SEED_USER from the direct-grant client smoke-cli (rag-ui allows only the browser flow).
+rag_token() {
+  local code
+  code=$(http /idp/realms/rag/protocol/openid-connect/token --data-urlencode grant_type=password \
+    --data-urlencode client_id=smoke-cli --data-urlencode "username=$SEED_USER" --data-urlencode "password=$SEED_PASSWORD")
+  [ "$code" = 200 ] || { echo "token:$code $(head -c 200 "$BODY")"; return 1; }
+  body_eval 'j["access_token"]'
+}
+# The RAG API as $SEED_USER: METHOD PATH [curl options]. Prints the status code; the body is in $BODY.
+api() { local method=$1 path=$2; shift 2; http "$path" -X "$method" -H "Authorization: Bearer $TOKEN" "$@"; }
+api_json() { api "$1" "$2" -H 'Content-Type: application/json' --data "$3"; }
+
+# Creates smoke-cli (rag-ui's mappers, so the same roles and audience) and $SEED_USER in group rag-admins.
+seed_identity() {
+  local code client user
+  code=$(kc_admin GET '/clients?clientId=rag-ui')
+  [ "$code" = 200 ] || { why "read client rag-ui: $code"; return; }
+  client=$(python3 -c 'import json,sys
+c = json.load(open(sys.argv[1]))[0]
+c.pop("id", None)
+for m in c.get("protocolMappers", []): m.pop("id", None)
+c.update(clientId="smoke-cli", name="smoke-cli", directAccessGrantsEnabled=True, standardFlowEnabled=False)
+print(json.dumps(c))' "$BODY")
+  code=$(kc_admin POST /clients "$client")
+  [ "$code" = 201 ] || { why "create client smoke-cli: $code $(head -c 200 "$BODY")"; return; }
+  user=$(python3 -c 'import json,sys; print(json.dumps({"username": sys.argv[1], "email": sys.argv[1] + "@rag.local",
+    "firstName": "Smoke", "lastName": "Admin", "enabled": True, "emailVerified": True, "groups": ["rag-admins"],
+    "credentials": [{"type": "password", "value": sys.argv[2], "temporary": False}]}))' "$SEED_USER" "$SEED_PASSWORD")
+  code=$(kc_admin POST /users "$user")
+  [ "$code" = 201 ] || { why "create user $SEED_USER: $code $(head -c 200 "$BODY")"; return; }
+}
+
+seed_data() {
+  local code status t=0
+  TOKEN=$(rag_token) || { why "$TOKEN"; return; }
+  code=$(api_json POST /api/v1/knowledge-bases '{"name": "Smoke round trip"}')
+  [ "$code" = 201 ] || { why "create Knowledge Base: $code $(head -c 200 "$BODY")"; return; }
+  KB_ID=$(body_eval 'j["id"]')
+  # Retrieval needs a grant, even for Admins.
+  code=$(api_json PUT "/api/v1/knowledge-bases/$KB_ID/grants" '{"grants": [{"principal_type": "group", "principal_value": "rag-admins"}]}')
+  [ "$code" = 200 ] || { why "grant rag-admins: $code $(head -c 200 "$BODY")"; return; }
+  # HTML rather than text: it is kept as a file in the uploads volume (text lives only in the database).
+  printf '<html><head><title>Lighthouse</title></head><body><p>%s</p></body></html>\n' "$FACT" >"$WORK/lighthouse.html"
+  code=$(api POST "/api/v1/knowledge-bases/$KB_ID/documents" -F "file=@$WORK/lighthouse.html;type=text/html")
+  [ "$code" = 202 ] || { why "upload Document: $code $(head -c 200 "$BODY")"; return; }
+  DOC_ID=$(body_eval 'j["id"]')
+  while :; do
+    code=$(api GET "/api/v1/documents/$DOC_ID")
+    status=$(body_eval 'j["status"]' 2>/dev/null || echo "http $code")
+    case $status in COMPLETED) break ;; FAILED) why "ingestion failed: $(body_eval 'j["error"]')"; return ;; esac
+    [ "$t" -lt 180 ] || { why "ingestion still $status after 180s"; return; }
+    sleep 2; t=$((t + 2))
+  done
+  code=$(api_json POST /api/v1/applications "{\"name\": \"Smoke round trip\", \"knowledge_base_ids\": [\"$KB_ID\"],
+    \"llm_provider\": \"openai-compatible\", \"llm_model\": \"stub-chat\"}")
+  [ "$code" = 201 ] || { why "create Application: $code $(head -c 200 "$BODY")"; return; }
+  APP_ID=$(body_eval 'j["id"]')
+}
+
+# One line describing what a restore must bring back; compared before and after.
+state() {
+  local code kb doc app hits files
+  TOKEN=$(rag_token) || { echo "$TOKEN"; return 0; }
+  code=$(api GET "/api/v1/knowledge-bases/$KB_ID")
+  kb=$([ "$code" = 200 ] && body_eval 'j["name"]' || echo "http $code")
+  code=$(api GET "/api/v1/documents/$DOC_ID")
+  doc=$([ "$code" = 200 ] && body_eval 'j["status"] + " with " + str(j["chunk_count"]) + " chunks"' || echo "http $code")
+  code=$(api GET "/api/v1/applications/$APP_ID")
+  app=$([ "$code" = 200 ] && body_eval '",".join([j["name"]] + [k["id"] for k in j["knowledge_bases"]])' || echo "http $code")
+  code=$(api_json POST "/api/v1/applications/$APP_ID/ask" "$QUERY")
+  hits=$([ "$code" = 200 ] && body_eval "sum(1 for s in j['sources'] if s.get('document_id') == '$DOC_ID' and 'Quartz' in s['chunk_text'])" || echo "http $code")
+  files=$(dc exec -T api find /tmp/rag-uploads -type f 2>/dev/null | wc -l | tr -d ' ')
+  echo "Knowledge Base [$kb], Document [$doc], Application [$app], search hits [$hits], uploaded files [$files]"
+}
+keycloak_users() {
+  local code u out=""
+  for u in "$FIRST_ADMIN" "$END_USER" "$SEED_USER"; do
+    code=$(kc_admin GET "/users?username=$u&exact=true")
+    out+="$u=$([ "$code" = 200 ] && body_eval 'j[0]["id"] if j else "missing"' || echo "http $code") "
+  done
+  echo "$out"
+}
+
+# restore_and_check LABEL: `ragctl restore` the archive, then require the seeded state and Keycloak users back.
+restore_and_check() {
+  local label=$1 after users
+  if ! ragctl restore "$ARCHIVE" --yes >"$WORK/restore.log" 2>&1; then
+    fail "ragctl restore ($label)" "$(tail -30 "$WORK/restore.log")"; return 1
+  fi
+  if ! dc up -d --wait --wait-timeout "$TIMEOUT" >"$WORK/up.log" 2>&1; then
+    fail "every service is healthy after the restore ($label)" "$(tail -20 "$WORK/up.log")"; return 1
+  fi
+  fetch_ca || { fail "Caddy's root certificate after the restore ($label)"; return 1; }
+  after=$(state) users=$(keycloak_users)
+  if [ "$after" = "$BASELINE" ] && [ "$users" = "$USERS" ]; then
+    pass "ragctl restore ($label) brings back the same $after, and Keycloak users $FIRST_ADMIN, $END_USER, $SEED_USER"
+  else
+    fail "ragctl restore ($label) brings back the same state" "before: $BASELINE | $USERS; after: $after | $users"
+    return 1
+  fi
+}
+
+round_trip() {
+  local code line kept old contents expected env_sum left
+  if ! seed_identity || ! seed_data; then fail "seed a Knowledge Base, an ingested Document and an Application" "$WHY"; return; fi
+  BASELINE=$(state) USERS=$(keycloak_users)
+  if [[ ! "$BASELINE" =~ Document\ \[COMPLETED\ with\ [1-9][0-9]*\ chunks\].*search\ hits\ \[[1-9][0-9]*\],\ uploaded\ files\ \[[1-9] ]] ||
+    [[ "$USERS" == *missing* ]] || [[ "$USERS" == *http* ]]; then
+    fail "the seeded Document answers a search" "$BASELINE | $USERS"; return
+  fi
+  pass "seeded through the API: $BASELINE"
+
+  # The cron job `ragctl install` writes runs `ragctl backup --keep 7` daily; this runs that same command.
+  ragctl_fn install_cron || { fail "ragctl writes the backup cron job"; return; }
+  line=$(grep -v '^#' "$WORK/cron.d-enterprise-rag" | grep 'ragctl backup' || true)
+  if [[ "$line" =~ ^30\ 2\ \*\ \*\ \*\ root\ /usr/local/bin/ragctl\ backup\ --keep\ 7\ \>\> ]]; then
+    pass "ragctl writes a daily backup cron job ($line)"
+  else
+    fail "ragctl writes a daily backup cron job" "${line:-no backup line in $(cat "$WORK/cron.d-enterprise-rag")}"
+  fi
+  # Eight earlier daily backups (simulated dates); with today's, keep-7 must delete the two oldest.
+  for old in 1 2 3 4 5 6 7 8; do
+    echo old >"$BACKUPS/enterprise-rag-2020010$old-023000.tar.gz.enc"
+    touch -t "2020010${old}0230" "$BACKUPS/enterprise-rag-2020010$old-023000.tar.gz.enc"
+  done
+  if ! ragctl backup --keep 7 >"$WORK/backup.log" 2>&1; then fail "ragctl backup" "$(tail -30 "$WORK/backup.log")"; return; fi
+  ARCHIVE=$(ls -1t "$BACKUPS"/enterprise-rag-*.tar.gz.enc | head -n1)
+  kept=$(find "$BACKUPS" -maxdepth 1 -name 'enterprise-rag-*.tar.gz.enc' | wc -l | tr -d ' ')
+  if [ "$kept" = 7 ] && [[ "$(basename "$ARCHIVE")" != enterprise-rag-2020* ]] &&
+    [ ! -e "$BACKUPS/enterprise-rag-20200101-023000.tar.gz.enc" ] && [ ! -e "$BACKUPS/enterprise-rag-20200102-023000.tar.gz.enc" ] &&
+    [ -e "$BACKUPS/enterprise-rag-20200103-023000.tar.gz.enc" ]; then
+    pass "keep 7: today's backup and the six newest earlier ones are kept, the two oldest deleted"
+  else
+    fail "keep-7 rotation" "$kept left: $(ls -1 "$BACKUPS" | tr '\n' ' ')"
+  fi
+
+  expected="VERSION env keycloak.dump opensearch-snapshot.tar rag_db.dump uploads.tar"
+  contents=$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$WORK/backup.key" -in "$ARCHIVE" |
+    tar -tzf - | sed 's|^[^/]*/*||' | grep . | LC_ALL=C sort | paste -sd' ' - || true)
+  if gzip -t "$ARCHIVE" 2>/dev/null; then
+    fail "the backup is encrypted" "$ARCHIVE is a readable gzip"
+  elif [ "$contents" = "$expected" ]; then
+    pass "one encrypted archive ($(basename "$ARCHIVE")) holding $contents"
+  else
+    fail "the backup holds both databases, the search snapshot, uploads, env and VERSION" "got: $contents"
+  fi
+
+  # A wrong key fails before anything is touched.
+  cp "$WORK/backup.key" "$WORK/backup.key.real"; secret 32 >"$WORK/backup.key"
+  env_sum=$(cksum <"$WORK/.env")
+  if ragctl restore "$ARCHIVE" --yes >"$WORK/wrong-key.log" 2>&1; then
+    fail "restore with the wrong key fails" "it succeeded"
+  elif ! grep -q 'cannot decrypt' "$WORK/wrong-key.log"; then
+    fail "restore with the wrong key fails clearly" "$(cat "$WORK/wrong-key.log")"
+  elif [ "$(cksum <"$WORK/.env")" != "$env_sum" ] || [ "$(state)" != "$BASELINE" ]; then
+    fail "restore with the wrong key changes nothing" "the settings or data changed"
+  else
+    pass "restore with the wrong key fails clearly ($(grep -o 'cannot decrypt.*' "$WORK/wrong-key.log" | head -n1)) and changes nothing"
+  fi
+  mv "$WORK/backup.key.real" "$WORK/backup.key"
+
+  # In place, the rollback path: the Document is deleted since the backup, and OpenSearch refuses wildcard deletes.
+  TOKEN=$(rag_token) || { fail "token for $SEED_USER" "$TOKEN"; return; }
+  code=$(api DELETE "/api/v1/documents/$DOC_ID")
+  [ "$code" = 204 ] || { fail "delete the Document before the in-place restore" "got $code"; return; }
+  dc exec -T opensearch curl -fsS -X PUT -H 'Content-Type: application/json' http://localhost:9200/_cluster/settings \
+    -d '{"persistent": {"action.destructive_requires_name": true}}' >/dev/null ||
+    { fail "set action.destructive_requires_name"; return; }
+  restore_and_check "in place, Document deleted since the backup, action.destructive_requires_name=true" || return
+
+  # Lose everything: every container and volume of the project.
+  dc --profile '*' down -v --remove-orphans >/dev/null 2>&1 || true
+  left=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
+  [ -z "$left" ] || { fail "wipe all volumes" "left: $left"; return; }
+  restore_and_check "after wiping every volume"
+}
+round_trip
+
 if [ "${SMOKE_ALL_PROFILES:-0}" = 1 ]; then
   # A service without a healthcheck (only the OTel Collector) must at least be running.
   unhealthy=$(dc ps -a --format '{{.Service}}|{{.Health}}|{{.State}}' | awk -F'|' '$2 != "healthy" && !($2 == "" && $3 == "running")')
@@ -323,3 +513,4 @@ if [ "$FAILURES" -gt 0 ]; then
   exit 1
 fi
 printf '%sAll checks passed.%s\n' "$G" "$N"
+FINISHED=1
