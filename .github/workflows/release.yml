@@ -109,6 +109,7 @@ jobs:
           b=dist/enterprise-rag-deploy
           mkdir -p "$b"
           cp -R deploy/. "$b/"
+          rm -rf "$b/smoke"
           cp -R telemetry "$b/"
           echo "$GITHUB_REF_NAME" > "$b/VERSION"
           tar -C dist -czf dist/enterprise-rag-deploy.tar.gz enterprise-rag-deploy

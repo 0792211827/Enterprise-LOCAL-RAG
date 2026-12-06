@@ -1,0 +1,30 @@
+# Layered over deploy/compose.yml by deploy/smoke/run.sh only; never part of an installation.
+# Adds the stub Inference endpoint and moves Caddy to spare host ports so the test can run beside other stacks.
+
+services:
+  caddy:
+    ports: !override
+      - "${SMOKE_HTTP_PORT:-8080}:80"
+      - "${SMOKE_HTTPS_PORT:-8443}:443"
+
+  inference:
+    # The API image already has Python; reusing it means nothing extra to pull.
+    image: ${RAG_IMAGE_REGISTRY:-local}/enterprise-local-rag-api:${RAG_VERSION:?}
+    command: ["python", "/stub/inference_stub.py"]
+    environment:
+      STUB_DIMENSION: ${EMBEDDING__DIMENSION:-384}
+      STUB_CHAT_MODEL: ${LLM__MODEL:-stub-chat}
+      STUB_EMBED_MODEL: ${EMBEDDING__MODEL:-stub-embed}
+    volumes:
+      - ./smoke/inference_stub.py:/stub/inference_stub.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [rag]
+
+  api:
+    depends_on:
+      inference:
+        condition: service_healthy

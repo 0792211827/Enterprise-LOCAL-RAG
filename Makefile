@@ -1,6 +1,6 @@
 .PHONY: help install infra app app-stop backend frontend pull-model psql start stop restart status logs health setup \
         format lint test test-telemetry-off test-cov frontend-setup frontend-dev frontend-build clean audit-purge chat-purge uploads-cleanup \
-        reindex eval eval-compare start-hardened health-hardened telemetry-start telemetry-start-hardened telemetry-stop connectors connector-sync ingest-samples
+        reindex eval eval-compare start-hardened health-hardened telemetry-start telemetry-start-hardened telemetry-stop connectors connector-sync ingest-samples smoke-prod
 
 # Task runner for Enterprise-LOCAL-RAG.
 #
@@ -162,6 +162,9 @@ lint: ## Lint and type check
 
 test: ## Run tests
 	cd backend && uv run python -m pytest
+
+smoke-prod: ## Production stack smoke test: build images, start deploy/compose.yml, check it through Caddy, tear down
+	deploy/smoke/run.sh
 
 test-telemetry-off: ## Run the API tests with telemetry off (answers must not change)
 	cd backend && RAG_TEST_TELEMETRY=off uv run python -m pytest tests/api

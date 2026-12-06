@@ -191,3 +191,33 @@ Telemetry adds about 500 MB. If the API is restarted for running out of memory (
 | Sign-in loops or "invalid token" | Check `ragctl config get AUTH__ISSUER` matches the issuer in the token. With an external identity provider, check the audience and role values. |
 | Health shows `degraded` with `embeddings_index: mismatch` | The embedding model changed without a re-index. Run `sudo ragctl models reindex`. |
 | Everything is slow on a 4 GB VM | Run `ragctl status`. If swap is heavily used, move to 8 GB. |
+
+## 9. Smoke-testing the stack (maintainers)
+
+Before tagging a release, or after changing anything in `deploy/`, run the production stack smoke test from a checkout. It needs Docker with the compose plugin, `curl`, `python3` and `openssl`, plus about 6 GB of free Docker memory. It does not need a real model.
+
+```bash
+make smoke-prod                                   # or: deploy/smoke/run.sh
+SMOKE_SKIP_BUILD=1 deploy/smoke/run.sh            # reuse the images built by the previous run
+SMOKE_ALL_PROFILES=1 deploy/smoke/run.sh          # also start the Connector and Telemetry, and require every service healthy
+```
+
+The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`. It then starts `deploy/compose.yml` under a throwaway project name (`rag-smoke-<timestamp>`) as an IP install on `https://127.0.0.1:8443`, with `tls internal` and the bundled Keycloak. The Inference endpoint is a stub OpenAI-compatible server (`deploy/smoke/inference_stub.py`) that answers chat and embeddings. Through Caddy, the script checks that:
+
+- the stub Inference endpoint passes the same endpoint check the installer runs;
+- HTTP redirects to HTTPS;
+- the UI answers 200 with its runtime config (same-origin API, OIDC issuer at `/idp`);
+- `/health` answers 200 with status `ok` and does not list Ollama;
+- `/api` without a token answers 401;
+- OIDC discovery shows the public issuer;
+- after a Keycloak restart, the realm import is skipped and the first Admin still exists, unchanged.
+
+HTTPS is checked against Caddy's own root certificate rather than with certificate checks turned off, so the certificate must be valid for the IP address. Each check prints `PASS` or `FAIL`. The script exits 1 if any check fails, and then prints the service logs. Whatever the outcome, it removes its containers, volumes and temporary directory. It leaves the images in place for `SMOKE_SKIP_BUILD=1`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMOKE_HTTP_PORT` / `SMOKE_HTTPS_PORT` | `8080` / `8443` | Host ports for Caddy, so the test runs beside other stacks |
+| `SMOKE_TIMEOUT` | `900` | Seconds to wait for every service to become healthy |
+| `SMOKE_KEEP` | `0` | `1` leaves the stack running and prints the command that removes it |
+
+`deploy/smoke/` is not part of the release bundle.

@@ -3,6 +3,14 @@
 # once). HTTPS is required either way: the UI's sign-in (PKCE) needs a secure browser context.
 {
 	admin off
+	# Browsers send no SNI to an IP address, and behind Docker's port mapping Caddy sees its container IP as the
+	# local address, so without this an IP install finds no certificate and every TLS handshake fails.
+	default_sni {$RAG_SITE_ADDRESS}
+}
+
+# The container healthcheck's own listener. compose.yml does not publish this port.
+http://:8081 {
+	respond /healthz 200
 }
 
 {$RAG_SITE_ADDRESS} {

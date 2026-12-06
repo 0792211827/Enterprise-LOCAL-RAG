@@ -51,10 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -S warning deploy/ragctl deploy/install.sh deploy/model-host/ragctl-models
+        run: shellcheck -S warning deploy/ragctl deploy/install.sh deploy/model-host/ragctl-models deploy/smoke/run.sh
       - name: compose files are valid
         run: |
           printf 'RAG_VERSION=ci\nPOSTGRES_PASSWORD=x\nREDIS_PASSWORD=x\nRAG_PUBLIC_URL=https://example.com\nRAG_SITE_ADDRESS=example.com\nRAG_TLS=internal\nKEYCLOAK_ADMIN_PASSWORD=x\nRAG_FIRST_ADMIN_PASSWORD=x\nGRAFANA_ADMIN_PASSWORD=x\n' > /tmp/ci.env
           cp /tmp/ci.env deploy/.env
           docker compose -f deploy/compose.yml --env-file deploy/.env --profile '*' config -q
+          docker compose -f deploy/compose.yml -f deploy/smoke/compose.smoke.yml --env-file deploy/.env --profile '*' config -q
           MODEL_API_KEY=x docker compose -f deploy/model-host/compose.yml -f deploy/model-host/compose.gpu.yml config -q
