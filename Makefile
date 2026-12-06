@@ -1,6 +1,6 @@
 .PHONY: help install infra app app-stop backend frontend pull-model psql start stop restart status logs health setup \
         format lint test test-telemetry-off test-cov frontend-setup frontend-dev frontend-build clean audit-purge chat-purge uploads-cleanup \
-        reindex eval eval-compare start-hardened health-hardened telemetry-start telemetry-start-hardened telemetry-stop connectors connector-sync ingest-samples smoke-prod smoke-install
+        reindex eval eval-compare start-hardened health-hardened telemetry-start telemetry-start-hardened telemetry-stop connectors connector-sync ingest-samples smoke-prod smoke-install smoke-model-host
 
 # Task runner for Enterprise-LOCAL-RAG.
 #
@@ -168,6 +168,9 @@ smoke-prod: ## Production stack smoke test: build images, start deploy/compose.y
 
 smoke-install: ## Unattended install test: run install.sh in a bare Ubuntu 24.04 systemd container, check and re-run it
 	deploy/smoke/install-test.sh
+
+smoke-model-host: ## Model host install test: install.sh --model-host and an app VM on it, in bare Ubuntu 24.04 containers
+	deploy/smoke/model-host-test.sh
 
 test-telemetry-off: ## Run the API tests with telemetry off (answers must not change)
 	cd backend && RAG_TEST_TELEMETRY=off uv run python -m pytest tests/api

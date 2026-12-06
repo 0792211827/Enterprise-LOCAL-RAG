@@ -85,9 +85,10 @@ fi
 export RAG_VERSION="$version"
 
 if [ "$mode" = model-host ]; then
-  mkdir -p "$RAG_HOME"
-  rm -rf "$RAG_HOME/model-host"
-  cp -R "$bundle/model-host" "$RAG_HOME/"
+  mkdir -p "$RAG_HOME/model-host"
+  # Replace the files but keep .env: it holds the API key the app VMs use.
+  find "$RAG_HOME/model-host" -mindepth 1 -maxdepth 1 ! -name .env -exec rm -rf {} +
+  cp -R "$bundle/model-host/." "$RAG_HOME/model-host/"
   chmod 755 "$RAG_HOME/model-host/ragctl-models"
   ln -sf "$RAG_HOME/model-host/ragctl-models" /usr/local/bin/ragctl-models
   log "Installed ragctl-models ($version)"

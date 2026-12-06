@@ -280,3 +280,22 @@ The script boots a bare Ubuntu 24.04 container that has only systemd in it, with
 `INSTALL_TEST_KEEP=1` leaves the machine running (`docker exec -it <name> bash`). `INSTALL_TEST_MEMORY` (default `5g`) caps its memory.
 
 If you have a real Ubuntu 24.04 VM, the same steps apply there by hand: run the unattended install from section 3 with `RAG_BUILD_FROM_SOURCE=1`, check that `sudo ragctl status` passes, `sudo ufw status` lists only 22, 80 and 443, and `stat -c '%U %a' /opt/enterprise-rag/.env` prints `root 600`. Then re-run it with `-s -- --force` and check `ragctl status` again.
+
+### Model host install test (release checklist)
+
+Before tagging a release, and after changing `install.sh --model-host`, `ragctl-models` or the Model host compose files, run the Model host install test from a checkout and record the result in the release notes. Like the install test, it tests the **committed** `HEAD`.
+
+```bash
+make smoke-model-host                             # or: deploy/smoke/model-host-test.sh
+MODELHOST_TEST_APP=0 deploy/smoke/model-host-test.sh   # the Model host only, about 10 minutes
+```
+
+It boots two bare Ubuntu 24.04 containers on one private network: a Model host without a GPU, and an app VM. A third container on the same network stands in for any other machine. The test runs `install.sh --model-host` unattended on the Model host, with a small chat model (`qwen2.5:0.5b`) and a small embedding model (`all-minilm`), and checks that:
+
+1. the install finishes on the CPU with a warning, takes no NVIDIA step and asks nothing, without `RAG_YES`, and pulls both models;
+2. the gateway answers 401 without the key or with a wrong one, and 404 outside `/v1` even with the key (Ollama's own API included), and with the key it proxies chat and embeddings;
+3. ufw allows the gateway port (11435) only from the app VM: the other container cannot connect, and Ollama's own port (11434) is reachable from neither;
+4. `ragctl-models key` shows the key, `ragctl-models pull` and `rm` add and remove a model in `ragctl-models list`, and re-running the install keeps the key;
+5. the app VM installs unattended with **My own Model host** (`RAG_CHAT_SOURCE=modelhost`), using the endpoint and key the Model host printed; then `ragctl models check` passes against the Model host, and an Application answers a question about an ingested Document end to end, through Caddy (`deploy/smoke/ask_e2e.py`).
+
+It needs about 7 GB of free Docker memory with the app VM, internet access to pull the models, and 30 to 50 minutes. `MODELHOST_TEST_MEMORY` (default `3g`) and `INSTALL_TEST_MEMORY` (default `5g`) cap the two machines, and `INSTALL_TEST_KEEP=1` leaves them running.

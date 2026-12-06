@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ragctl-models: turn a GPU VM into a Model host for Enterprise Local RAG (docs/adr/0007).
 #
-#   ragctl-models install            NVIDIA driver + container toolkit, Ollama, key-protected gateway, models
+#   ragctl-models install            NVIDIA driver + container toolkit (none without a GPU: CPU only, for testing),
+#                                    Ollama, key-protected gateway, models
 #   ragctl-models status             containers, GPU, loaded models, endpoint
 #   ragctl-models pull <model>       download another model (any name from https://ollama.com/library)
 #   ragctl-models rm <model>         delete a model
@@ -80,7 +81,7 @@ has_nvidia_gpu() { [[ "$(lspci 2>/dev/null)" == *[Nn][Vv][Ii][Dd][Ii][Aa]* ]]; }
 install_docker() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg openssl python3 ufw pciutils unattended-upgrades >/dev/null
+  apt-get install -y -qq ca-certificates curl gnupg iproute2 openssl python3 ufw pciutils unattended-upgrades >/dev/null
   if ! have docker; then log "Installing Docker Engine"; curl -fsSL https://get.docker.com | sh >/dev/null; fi
   systemctl enable --now docker >/dev/null 2>&1 || true
   printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
@@ -92,7 +93,8 @@ setup_gpu() {
   if [ "${RAG_MODELHOST_CPU:-0}" = 1 ]; then return 1; fi
   if ! has_nvidia_gpu; then
     warn "No NVIDIA GPU found. Models will run on the CPU: fine for testing, too slow for real use."
-    confirm "Continue without a GPU?" || die "cancelled"
+    # Unattended, the CPU is the answer; set RAG_MODELHOST_CPU=1 to say so without the warning.
+    if tty_ok; then confirm "Continue without a GPU?" || die "cancelled"; fi
     return 1
   fi
   if ! nvidia-smi >/dev/null 2>&1; then
@@ -120,7 +122,10 @@ setup_gpu() {
   return 0
 }
 
-gpu_vram_gb() { nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END {print int(s/1024)}'; }
+gpu_vram_gb() {
+  have nvidia-smi || { echo 0; return; }
+  nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END {print int(s/1024)}'
+}
 
 # A sensible default chat model for the GPU memory available; the Operator can choose any other.
 default_chat_model() {
@@ -133,7 +138,7 @@ default_chat_model() {
 
 firewall() {
   [ "${RAG_SKIP_FIREWALL:-0}" = 1 ] && return
-  local ssh_port=${SSH_CONNECTION##* }; ssh_port=${ssh_port:-22}
+  local ssh_port=${SSH_CONNECTION:-}; ssh_port=${ssh_port##* }; ssh_port=${ssh_port:-22}
   ufw allow "${ssh_port}/tcp" >/dev/null
   [ "$ssh_port" = 22 ] || ufw allow 22/tcp >/dev/null
   local site; site=$(env_get MODEL_SITE)
@@ -273,7 +278,7 @@ cmd_uninstall() {
   log "Uninstalled"
 }
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   local cmd=${1:-help}; shift || true

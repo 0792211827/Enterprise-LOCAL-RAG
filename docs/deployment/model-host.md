@@ -4,7 +4,7 @@ A **Model host** is a separate GPU VM that serves the chat model and the embeddi
 
 ## Install
 
-On an Ubuntu 22.04 or 24.04 VM with an NVIDIA GPU:
+On an Ubuntu 22.04 or 24.04 VM with an NVIDIA GPU (without one, models run on the CPU: fine for testing, too slow for real use):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/main/deploy/install.sh | sudo bash -s -- --model-host
@@ -22,7 +22,17 @@ curl -fsSL https://raw.githubusercontent.com/0792211827/Enterprise-LOCAL-RAG/mai
 Unattended:
 
 ```bash
-... | sudo RAG_NONINTERACTIVE=1 RAG_YES=1 RAG_APP_IPS=10.0.0.4 RAG_MODELHOST_CHAT_MODEL=qwen2.5:7b bash -s -- --model-host
+... | sudo RAG_NONINTERACTIVE=1 RAG_APP_IPS=10.0.0.4 RAG_MODELHOST_CHAT_MODEL=qwen2.5:7b bash -s -- --model-host
+```
+
+Without a GPU, an unattended install continues on the CPU after a warning (`RAG_MODELHOST_CPU=1` skips the GPU setup altogether). Running the installer again updates the files and keeps the API key, so the app VMs stay connected.
+
+Then, on the app VM, choose **My own Model host** and enter the printed endpoint, key and models, or unattended:
+
+```bash
+... | sudo RAG_NONINTERACTIVE=1 RAG_CHAT_SOURCE=modelhost RAG_CHAT_URL=http://10.0.0.5:11435/v1 RAG_CHAT_API_KEY=<key> \
+  RAG_CHAT_MODEL=qwen2.5:7b RAG_EMBED_SOURCE=same RAG_EMBED_MODEL=bge-m3 ... bash
+sudo ragctl models check
 ```
 
 ## Choosing models

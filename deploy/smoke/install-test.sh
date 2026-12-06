@@ -29,8 +29,9 @@ set -Eeuo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 NAME="rag-install-test-$(date +%s)"
-IMAGE=rag-install-test-ubuntu:24.04
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rag-install-test.XXXXXX")
+# shellcheck source=machine.sh
+. "$REPO/deploy/smoke/machine.sh"
 
 if [ -t 1 ]; then G=$'\e[32m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G='' R='' B='' N=''; fi
 log()  { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
@@ -48,9 +49,9 @@ cleanup() {
     echo "  remove with: docker rm -f $NAME $NAME-inference; docker network rm $NAME; docker volume rm $NAME-docker $NAME-containerd"
   else
     log "Removing $NAME"
-    docker rm -f "$NAME" "$NAME-inference" >/dev/null 2>&1 || true
+    remove_machine "$NAME"
+    docker rm -f "$NAME-inference" >/dev/null 2>&1 || true
     docker network rm "$NAME" >/dev/null 2>&1 || true
-    docker volume rm "$NAME-docker" "$NAME-containerd" >/dev/null 2>&1 || true
   fi
   rm -rf "$WORK"
   exit "$status"
@@ -69,34 +70,17 @@ SHA=$(git -C "$REPO" rev-parse HEAD)
 git -C "$REPO" bundle create -q "$WORK/src.bundle" HEAD
 
 log "Building the bare Ubuntu 24.04 image (systemd only)"
-cat >"$WORK/Dockerfile" <<'EOF'
-FROM ubuntu:24.04
-RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd systemd-sysv >/dev/null \
- && rm -rf /var/lib/apt/lists/* \
- && systemctl mask getty.target console-getty.service systemd-logind.service systemd-udevd.service
-STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
-EOF
-docker build -q -t "$IMAGE" "$WORK" >/dev/null
+build_machine_image "$WORK"
 
 docker network create "$NAME" >/dev/null
 docker run -d --name "$NAME-inference" --network "$NAME" \
   -v "$REPO/deploy/smoke/inference_stub.py:/stub.py:ro" -e STUB_EMBED_MODELS=stub-embed:384 \
   python:3.12-alpine python /stub.py >/dev/null
-# Docker in the machine keeps its images and volumes on real volumes: overlayfs cannot stack on the container's own.
-docker run -d --name "$NAME" --hostname rag-vm --privileged --cgroupns=private \
-  --memory "${INSTALL_TEST_MEMORY:-5g}" --tmpfs /run --tmpfs /run/lock \
-  -v "$NAME-docker:/var/lib/docker" -v "$NAME-containerd:/var/lib/containerd" --network "$NAME" "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do
-  state=$(docker exec "$NAME" systemctl is-system-running 2>/dev/null || true)
-  case $state in running|degraded) break ;; esac
-  sleep 1
-done
-case $state in running|degraded) ;; *) die "systemd did not boot in the test machine (state: ${state:-none})" ;; esac
+start_machine "$NAME" "$NAME" "${INSTALL_TEST_MEMORY:-5g}" rag-vm || die "systemd did not boot in the test machine"
 docker cp "$WORK/src.bundle" "$NAME:/root/src.bundle"
 docker cp "$REPO/deploy/install.sh" "$NAME:/root/install.sh"
-VM_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NAME\").IPAddress}}" "$NAME")
-STUB_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NAME\").IPAddress}}" "$NAME-inference")
+VM_IP=$(machine_ip "$NAME" "$NAME")
+STUB_IP=$(machine_ip "$NAME-inference" "$NAME")
 
 # The unattended answers, as an Operator would pass them through cloud-init.
 INSTALL_ENV="RAG_NONINTERACTIVE=1 RAG_YES=1 RAG_BUILD_FROM_SOURCE=1 RAG_GIT_URL=/root/src.bundle RAG_GIT_REF=$SHA \
@@ -127,7 +111,7 @@ else
 fi
 
 # The RAM check reads the cgroup limit, as on any container or LXC host; ragctl's own check_host, nothing else.
-if out=$(docker run --rm --memory 3g -v "$REPO/deploy/ragctl:/ragctl:ro" "$IMAGE" bash -c '. /ragctl; check_host' 2>&1); then
+if out=$(docker run --rm --memory 3g -v "$REPO/deploy/ragctl:/ragctl:ro" "$MACHINE_IMAGE" bash -c '. /ragctl; check_host' 2>&1); then
   fail "a 3 GB host is refused" "check_host passed"
 elif [[ "$out" == *"needs at least 4 GB RAM (found 3072 MB)"* ]]; then
   pass "a 3 GB host is refused (needs at least 4 GB RAM (found 3072 MB))"
