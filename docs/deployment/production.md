@@ -135,15 +135,16 @@ All operations go through `ragctl`. It is installed at `/usr/local/bin/ragctl`; 
 | `ragctl backup` | Takes an encrypted backup now. A daily backup also runs at 02:30, and the last 7 are kept in `/var/backups/enterprise-rag`. |
 | `ragctl restore <file>` | Restores a backup. This is also how you roll back. |
 | `ragctl upgrade [--to vX.Y.Z]` | Backs up, then moves to the latest (or given) release |
-| `ragctl models show` / `ragctl models check` | Shows or tests the Inference endpoints |
+| `ragctl models show` / `ragctl models check` | Shows or tests the Inference endpoints. `check` prints each model, its endpoint, how long it took to answer and the embedding dimension. |
 | `ragctl models set-chat` | Switches the chat model or provider. No re-indexing is needed. |
-| `ragctl models set-embeddings` | Switches the embedding model, then re-embeds every Document |
+| `ragctl models set-embeddings [--reindex]` | Switches the embedding model and detects its dimension. Run `ragctl models reindex` afterwards, or pass `--reindex` to do both at once. |
+| `ragctl models reindex` | Re-embeds every Document with the configured embedding model. Safe to run again if it is interrupted. |
 | `ragctl enable` / `ragctl disable` `telemetry` or `connector` | Turns optional parts on or off |
 | `ragctl config get` / `set` / `edit` | Reads or changes settings in `/opt/enterprise-rag/.env`, then applies them |
 | `ragctl stop` / `start` / `restart` | Controls the containers |
 | `ragctl uninstall [--purge]` | Removes the containers. `--purge` also deletes all data; backups are kept. |
 
-**Changing the embedding model** changes what every stored vector means. Until the re-index finishes, search falls back to keyword matching and uploads are refused. On a large corpus with a cloud vendor, the re-index also costs money. Changing the chat model is instant.
+**Changing the embedding model** changes what every stored vector means, so the platform never mixes old and new vectors. After `set-embeddings`, and until `ragctl models reindex` finishes, health reports `degraded` with `embeddings_index: mismatch`, uploads are refused with 409 and a message naming the fix, and search falls back to keyword matching. While the re-index runs, search keeps answering by keywords from the old index until the new one is swapped in. On a large corpus with a cloud vendor, the re-index also costs money. Changing the chat model is instant.
 
 **Backups** are one encrypted file each, holding the database and Keycloak's database (so users come back too), a snapshot of the search index (nothing is embedded again on restore), the uploaded files, the settings (`.env`) and the version. They are encrypted with the key in `/opt/enterprise-rag/backup.key`. The daily job keeps the newest 7; `ragctl backup --keep N` keeps N.
 
@@ -222,7 +223,12 @@ The script builds the API and UI images as `local/enterprise-local-rag-*:smoke`.
   - the backup is one encrypted file holding both databases, the search snapshot, uploads, `.env` and `VERSION`;
   - restoring with the wrong key fails clearly and changes nothing;
   - `ragctl restore` in place, after the Document was deleted and with OpenSearch set to refuse wildcard deletes (`action.destructive_requires_name`), brings back the same Knowledge Base, Document and chunks, Application, search results, uploaded file and Keycloak users;
-  - so does `ragctl restore` after every container and volume has been removed.
+  - so does `ragctl restore` after every container and volume has been removed;
+- an embedding model swap, also through this checkout's `ragctl` (the stub serves `stub-embed` at 384 dimensions and `stub-embed-large` at 768):
+  - `ragctl models set-embeddings` switches to `stub-embed-large`, detects 768 dimensions and warns that a re-index is required;
+  - `/health` then reports `degraded` with an `embeddings_index` mismatch, an upload gets 409 naming `ragctl models reindex`, and search still finds the seeded Document by keywords;
+  - `ragctl models check` reports the model, endpoint, latency and dimension of both endpoints;
+  - after `ragctl models reindex`, `/health` is `ok`, hybrid search finds the seeded Document again, nothing was lost, and a new upload is ingested.
 
 HTTPS is checked against Caddy's own root certificate rather than with certificate checks turned off, so the certificate must be valid for the IP address. Each check prints `PASS` or `FAIL`. The script exits 1 if any check fails, and then prints the service logs (and, for the browser login, Playwright's output and the page it last saw). Whatever the outcome, it removes its containers, volumes and temporary directory. It leaves the images in place for `SMOKE_SKIP_BUILD=1`.
 

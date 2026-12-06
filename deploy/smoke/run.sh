@@ -4,7 +4,8 @@
 # Builds the API and UI images from this checkout, starts deploy/compose.yml under a throwaway project name as an
 # IP install (RAG_SITE_ADDRESS=127.0.0.1, `tls internal`) with the bundled Keycloak and a stub OpenAI-compatible
 # Inference endpoint, checks it through Caddy the way an Operator would see it, runs a `ragctl backup` / `ragctl
-# restore` round trip (in place, then onto wiped volumes), then removes its containers and volumes whatever happened.
+# restore` round trip (in place, then onto wiped volumes), swaps the embedding model to one of another dimension
+# (`ragctl models set-embeddings`, `check`, `reindex`), then removes its containers and volumes whatever happened.
 #
 #   deploy/smoke/run.sh
 #
@@ -355,8 +356,20 @@ print(json.dumps(c))' "$BODY")
   [ "$code" = 201 ] || { why "create user $SEED_USER: $code $(head -c 200 "$BODY")"; return; }
 }
 
-seed_data() {
+# wait_ingested DOCUMENT_ID: until the Document is COMPLETED (returns 1 with $WHY set if it fails or takes too long).
+wait_ingested() {
   local code status t=0
+  while :; do
+    code=$(api GET "/api/v1/documents/$1")
+    status=$(body_eval 'j["status"]' 2>/dev/null || echo "http $code")
+    case $status in COMPLETED) return 0 ;; FAILED) why "ingestion failed: $(body_eval 'j["error"]')"; return ;; esac
+    [ "$t" -lt 180 ] || { why "ingestion still $status after 180s"; return; }
+    sleep 2; t=$((t + 2))
+  done
+}
+
+seed_data() {
+  local code
   TOKEN=$(rag_token) || { why "$TOKEN"; return; }
   code=$(api_json POST /api/v1/knowledge-bases '{"name": "Smoke round trip"}')
   [ "$code" = 201 ] || { why "create Knowledge Base: $code $(head -c 200 "$BODY")"; return; }
@@ -369,13 +382,7 @@ seed_data() {
   code=$(api POST "/api/v1/knowledge-bases/$KB_ID/documents" -F "file=@$WORK/lighthouse.html;type=text/html")
   [ "$code" = 202 ] || { why "upload Document: $code $(head -c 200 "$BODY")"; return; }
   DOC_ID=$(body_eval 'j["id"]')
-  while :; do
-    code=$(api GET "/api/v1/documents/$DOC_ID")
-    status=$(body_eval 'j["status"]' 2>/dev/null || echo "http $code")
-    case $status in COMPLETED) break ;; FAILED) why "ingestion failed: $(body_eval 'j["error"]')"; return ;; esac
-    [ "$t" -lt 180 ] || { why "ingestion still $status after 180s"; return; }
-    sleep 2; t=$((t + 2))
-  done
+  wait_ingested "$DOC_ID" || return
   code=$(api_json POST /api/v1/applications "{\"name\": \"Smoke round trip\", \"knowledge_base_ids\": [\"$KB_ID\"],
     \"llm_provider\": \"openai-compatible\", \"llm_model\": \"stub-chat\"}")
   [ "$code" = 201 ] || { why "create Application: $code $(head -c 200 "$BODY")"; return; }
@@ -500,6 +507,100 @@ round_trip() {
   restore_and_check "after wiping every volume"
 }
 round_trip
+
+# ── embedding model swap (ragctl models set-embeddings / check / reindex) ────────────────────────────────────────
+# The stub serves stub-embed (384 dimensions, the installed model) and stub-embed-large (768). Switching must leave
+# the old vectors alone: health degraded, uploads refused with the fix, keyword search still answering; the reindex
+# must bring back hybrid search over the same Documents.
+log "Embedding model swap"
+
+# The seeded fact through /api/v1/hybrid-search: "<search_mode> <hits naming Quartz in the seeded Document>".
+search_fact() {
+  local code
+  code=$(api_json POST /api/v1/hybrid-search/ '{"query": "Who is the smoke-test lighthouse keeper Quartz?", "use_hybrid": true}')
+  [ "$code" = 200 ] || { echo "http $code $(head -c 200 "$BODY")"; return; }
+  body_eval "j['search_mode'] + ' ' + str(sum(1 for h in j['hits'] if h['document_id'] == '$DOC_ID' and 'Quartz' in (h.get('chunk_text') or '')))"
+}
+# /health as "<status> <embeddings_index status> configured=<..> indexed=<..>".
+health_line() {
+  local code
+  code=$(http /health)
+  [ "$code" = 200 ] || { echo "http $code"; return; }
+  body_eval '" ".join([j["status"], j["services"]["embeddings_index"]["status"],
+    "configured=" + str(j["services"]["embeddings_index"].get("configured")), "indexed=" + str(j["services"]["embeddings_index"].get("indexed"))])'
+}
+# upload NAME: a small HTML Document into the seeded Knowledge Base; prints the status code.
+upload() {
+  printf '<html><body><p>%s is a document added during the embedding swap.</p></body></html>\n' "$1" >"$WORK/$1.html"
+  api POST "/api/v1/knowledge-bases/$KB_ID/documents" -F "file=@$WORK/$1.html;type=text/html"
+}
+
+embedding_swap() {
+  local out found health detail code doc
+  TOKEN=$(rag_token) || { fail "token for $SEED_USER" "$TOKEN"; return; }
+  [ -n "$DOC_ID" ] && found=$(search_fact) && [[ "$found" =~ ^hybrid\ [1-9] ]] ||
+    { fail "before the swap, hybrid search finds the seeded Document" "${found:-nothing seeded}"; return; }
+
+  if ! out=$(RAG_EMBED_SOURCE=same RAG_EMBED_MODEL=stub-embed-large ragctl models set-embeddings --yes 2>&1); then
+    fail "ragctl models set-embeddings" "$(echo "$out" | tail -20)"; return
+  fi
+  if [ "$(env_get EMBEDDING__MODEL)" = stub-embed-large ] && [ "$(env_get EMBEDDING__DIMENSION)" = 768 ] &&
+    [[ "$out" == *"RE-INDEX IS REQUIRED"*"ragctl models reindex"* ]]; then
+    pass "ragctl models set-embeddings switches to stub-embed-large, detects 768 dimensions and warns that a re-index is required"
+  else
+    fail "ragctl models set-embeddings switches the model and warns" \
+      "EMBEDDING__MODEL=$(env_get EMBEDDING__MODEL) EMBEDDING__DIMENSION=$(env_get EMBEDDING__DIMENSION); output: $out"
+  fi
+
+  health=$(health_line)
+  if [ "$health" = "degraded mismatch configured=stub-embed-large (768) indexed=stub-embed (384)" ]; then
+    pass "/health reports degraded with an embeddings-index mismatch ($health)"
+  else
+    fail "/health reports degraded with an embeddings-index mismatch" "$health"
+  fi
+
+  code=$(upload swap-refused)
+  detail=$(body_eval 'j.get("detail", "")' 2>/dev/null || true)
+  if [ "$code" = 409 ] && [[ "$detail" == *"ragctl models reindex"* ]]; then
+    pass "an upload is refused with 409 and the fix ($(echo "$detail" | cut -c1-90)...)"
+  else
+    fail "an upload is refused with 409 naming ragctl models reindex" "got $code $detail"
+  fi
+
+  found=$(search_fact)
+  if [[ "$found" =~ ^bm25\ [1-9] ]]; then pass "search still finds the seeded Document by keywords ($found)"
+  else fail "search falls back to keywords and still finds the seeded Document" "$found"; fi
+
+  if out=$(ragctl models check 2>&1) &&
+    [[ "$out" =~ PASS\ +chat:\ stub-chat\ at\ http://inference:8080/v1\ answered\ \'pong\'\ in\ [0-9]+\ ms ]] &&
+    [[ "$out" =~ PASS\ +embeddings:\ stub-embed-large\ at\ http://inference:8080/v1,\ 768\ dimensions,\ [0-9]+\ ms ]]; then
+    pass "ragctl models check reports model, latency and dimension: $(echo "$out" | grep PASS | tr '\n' ' ' | sed 's/  */ /g')"
+  else
+    fail "ragctl models check reports both endpoints" "$out"
+  fi
+
+  if ! out=$(ragctl models reindex 2>&1); then fail "ragctl models reindex" "$(echo "$out" | tail -20)"; return; fi
+  health=$(health_line)
+  if [ "$health" = "ok healthy configured=stub-embed-large (768) indexed=stub-embed-large (768)" ]; then
+    pass "after ragctl models reindex, /health is ok again ($health)"
+  else
+    fail "after ragctl models reindex, /health is ok" "$health"
+  fi
+  TOKEN=$(rag_token) || { fail "token for $SEED_USER" "$TOKEN"; return; }
+  found=$(search_fact)
+  if [[ "$found" =~ ^hybrid\ [1-9] ]]; then pass "hybrid (vector) search finds the seeded Document again ($found)"
+  else fail "hybrid search works again after the reindex" "$found"; fi
+  out=$(state)
+  if [ "$out" = "$BASELINE" ]; then pass "every Document was re-embedded and nothing was lost: $out"
+  else fail "the reindex keeps every Document" "before: $BASELINE; after: $out"; fi
+
+  code=$(upload swap-accepted)
+  if [ "$code" != 202 ]; then fail "uploads are accepted again after the reindex" "got $code $(head -c 200 "$BODY")"; return; fi
+  doc=$(body_eval 'j["id"]')
+  if wait_ingested "$doc"; then pass "uploads are accepted and ingested again with stub-embed-large"
+  else fail "a new upload is ingested after the reindex" "$WHY"; fi
+}
+embedding_swap
 
 if [ "${SMOKE_ALL_PROFILES:-0}" = 1 ]; then
   # A service without a healthcheck (only the OTel Collector) must at least be running.

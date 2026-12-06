@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 
 from src.cli.check_endpoints import run_checks
@@ -28,7 +29,10 @@ class FakeLLM:
 
 
 def settings(dimension=1024):
-    return SimpleNamespace(llm=SimpleNamespace(model="chat-model"), embedding=SimpleNamespace(dimension=dimension))
+    return SimpleNamespace(
+        llm=SimpleNamespace(model="chat-model", endpoint="http://models:8080/v1"),
+        embedding=SimpleNamespace(dimension=dimension, model="embed-model", endpoint="http://embed:9090/v1"),
+    )
 
 
 async def test_passes_when_chat_answers_and_dimension_matches():
@@ -50,3 +54,11 @@ async def test_fails_when_chat_endpoint_errors_or_answers_empty():
     empty = await run_checks(settings(), llm=FakeLLM(reply="  "), embeddings=FakeEmbeddings(1024))
     assert errored[0][0] is False and "refused" in errored[0][2]
     assert empty[0][0] is False
+
+
+async def test_reports_model_endpoint_and_latency_for_both_endpoints():
+    results = await run_checks(settings(1024), llm=FakeLLM(), embeddings=FakeEmbeddings(1024))
+    (_, _, chat), (_, _, embed) = results
+    assert "chat-model" in chat and "http://models:8080/v1" in chat and re.search(r"\d+ ms", chat)
+    assert "embed-model" in embed and "http://embed:9090/v1" in embed and "1024 dimensions" in embed
+    assert re.search(r"\d+ ms", embed)

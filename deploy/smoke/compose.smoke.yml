@@ -12,9 +12,9 @@ services:
     image: ${RAG_IMAGE_REGISTRY:-local}/enterprise-local-rag-api:${RAG_VERSION:?}
     command: ["python", "/stub/inference_stub.py"]
     environment:
-      STUB_DIMENSION: ${EMBEDDING__DIMENSION:-384}
-      STUB_CHAT_MODEL: ${LLM__MODEL:-stub-chat}
-      STUB_EMBED_MODEL: ${EMBEDDING__MODEL:-stub-embed}
+      STUB_CHAT_MODEL: stub-chat
+      # Fixed, not read from .env: `ragctl models set-embeddings` must find the second model already served.
+      STUB_EMBED_MODELS: stub-embed:384,stub-embed-large:768
     volumes:
       - ./smoke/inference_stub.py:/stub/inference_stub.py:ro
     healthcheck:

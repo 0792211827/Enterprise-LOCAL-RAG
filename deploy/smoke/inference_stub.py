@@ -1,8 +1,11 @@
 """A stand-in OpenAI-compatible Inference endpoint for the production smoke test. Standard library only.
 
-    GET  /v1/models             one chat and one embedding model
+    GET  /v1/models             the chat model and every embedding model
     POST /v1/chat/completions   always answers "pong" (plain or streamed)
-    POST /v1/embeddings         deterministic unit vectors of STUB_DIMENSION floats (default 384)
+    POST /v1/embeddings         deterministic unit vectors, as long as the requested model's dimension
+
+STUB_EMBED_MODELS lists the embedding models as name:dimension pairs (default stub-embed:384), so the smoke test
+can switch to a model of another dimension; an unknown model gets 404, as from a real server.
 
 No model runs: the smoke test checks the platform's wiring, not answer quality.
 """
@@ -14,15 +17,18 @@ import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DIMENSION = int(os.environ.get("STUB_DIMENSION", "384"))
 CHAT_MODEL = os.environ.get("STUB_CHAT_MODEL", "stub-chat")
-EMBED_MODEL = os.environ.get("STUB_EMBED_MODEL", "stub-embed")
+EMBED_MODELS = {
+    name.strip(): int(dimension)
+    for name, _, dimension in (pair.partition(":") for pair in os.environ.get("STUB_EMBED_MODELS", "stub-embed:384").split(","))
+    if name.strip()
+}
 ANSWER = "pong"
 
 
-def embed(text: str) -> list:
+def embed(text: str, dimension: int) -> list:
     seed = hashlib.sha256(text.encode()).digest()
-    raw = [((seed[i % len(seed)] + i) % 251) / 251.0 - 0.5 for i in range(DIMENSION)]
+    raw = [((seed[i % len(seed)] + i) % 251) / 251.0 - 0.5 for i in range(dimension)]
     norm = math.sqrt(sum(x * x for x in raw)) or 1.0
     return [x / norm for x in raw]
 
@@ -42,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
         if self.path.rstrip("/") in ("/v1/models", "/models"):
-            models = [{"id": m, "object": "model", "owned_by": "stub"} for m in (CHAT_MODEL, EMBED_MODEL)]
+            models = [{"id": m, "object": "model", "owned_by": "stub"} for m in (CHAT_MODEL, *EMBED_MODELS)]
             return self._json(200, {"object": "list", "data": models})
         if self.path == "/healthz":
             return self._json(200, {"status": "ok"})
@@ -52,11 +58,15 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.rstrip("/").removeprefix("/v1")
         body = self._body()
         if path == "/embeddings":
+            model = body.get("model") or next(iter(EMBED_MODELS))
+            if model not in EMBED_MODELS:
+                return self._json(404, {"error": {"message": f"model '{model}' not found", "type": "invalid_request_error"}})
             inputs = body.get("input") or []
             inputs = [inputs] if isinstance(inputs, str) else inputs
-            data = [{"object": "embedding", "index": i, "embedding": embed(str(t))} for i, t in enumerate(inputs)]
+            vectors = [embed(str(t), EMBED_MODELS[model]) for t in inputs]
+            data = [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)]
             usage = {"prompt_tokens": len(inputs), "total_tokens": len(inputs)}
-            return self._json(200, {"object": "list", "model": body.get("model", EMBED_MODEL), "data": data, "usage": usage})
+            return self._json(200, {"object": "list", "model": model, "data": data, "usage": usage})
         if path == "/chat/completions":
             model = body.get("model", CHAT_MODEL)
             created = int(time.time())
@@ -98,5 +108,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("STUB_PORT", "8080"))
-    print(f"inference stub on :{port} ({CHAT_MODEL}, {EMBED_MODEL} x {DIMENSION})", flush=True)
+    embed_models = ", ".join(f"{name} x {dimension}" for name, dimension in EMBED_MODELS.items())
+    print(f"inference stub on :{port} ({CHAT_MODEL}; {embed_models})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

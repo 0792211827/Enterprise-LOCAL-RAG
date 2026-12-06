@@ -7,7 +7,7 @@
 #   ragctl upgrade [--to vX.Y.Z]      backup, then move to the latest (or given) release
 #   ragctl backup [--keep N]          encrypted backup to /var/backups/enterprise-rag (default keep 7)
 #   ragctl restore <file> [--yes]     restore a backup (also the rollback path after a bad upgrade)
-#   ragctl models show|check|set-chat|set-embeddings|reindex
+#   ragctl models show|check|set-chat|set-embeddings [--reindex]|reindex
 #   ragctl enable|disable connector|telemetry
 #   ragctl config get KEY | set KEY VALUE | edit
 #   ragctl restart | stop | start
@@ -214,6 +214,30 @@ probe_embedding_dimension() {
   curl -fsS --max-time 60 ${auth[@]+"${auth[@]}"} -H 'Content-Type: application/json' \
     -d "{\"model\": \"$model\", \"input\": [\"dimension probe\"]}" "$url/embeddings" |
     python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
+}
+
+# The same probe from inside the API image, on the platform's own network: what the API will reach, whatever the
+# host can. The key goes through the environment, never the command line.
+probe_embedding_dimension_in_api() {
+  PROBE_URL=$1 PROBE_KEY=$2 PROBE_MODEL=$3 dc run --rm --no-deps -T -e PROBE_URL -e PROBE_KEY -e PROBE_MODEL api python -c '
+import json, os, urllib.request
+headers = {"Content-Type": "application/json"}
+if os.environ["PROBE_KEY"]:
+    headers["Authorization"] = "Bearer " + os.environ["PROBE_KEY"]
+body = json.dumps({"model": os.environ["PROBE_MODEL"], "input": ["dimension probe"]}).encode()
+request = urllib.request.Request(os.environ["PROBE_URL"] + "/embeddings", body, headers)
+try:
+    print(len(json.load(urllib.request.urlopen(request, timeout=60))["data"][0]["embedding"]))
+except Exception as exc:
+    raise SystemExit(f"{type(exc).__name__}: {exc}")'
+}
+
+# allow_endpoint_host URL: let Applications use URL's host too. An empty list allows any host, so it stays empty.
+allow_endpoint_host() {
+  local hosts; hosts=$(env_get LLM__ALLOWED_ENDPOINT_HOSTS)
+  [ -n "$hosts" ] || return 0
+  hosts=$(printf '%s\n' "$(echo "$hosts" | tr ',' '\n')" "$(url_host "$1")" | grep . | sort -u | paste -sd, -)
+  env_set LLM__ALLOWED_ENDPOINT_HOSTS "$hosts"
 }
 
 configure_models() {
@@ -708,22 +732,33 @@ cmd_models() {
       need_root models
       choose_endpoint chat
       env_set LLM__ENDPOINT "$EP_URL"; env_set LLM__API_KEY "$EP_KEY"; env_set LLM__MODEL "$EP_MODEL"
-      local hosts; hosts=$(printf '%s\n' "$(env_get LLM__ALLOWED_ENDPOINT_HOSTS | tr ',' '\n')" "$(url_host "$EP_URL")" | grep . | sort -u | paste -sd, -)
-      env_set LLM__ALLOWED_ENDPOINT_HOSTS "$hosts"
+      allow_endpoint_host "$EP_URL"
       dc up -d api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
       dc exec -T api python -m src.cli.check_endpoints ;;
     set-embeddings)
       need_root models
-      warn "Changing the embedding model means EVERY Document is embedded again (re-index)."
-      warn "Until that finishes, search falls back to keyword matching and new uploads are refused."
+      local a reindex=0
+      for a in "$@"; do case $a in --reindex) reindex=1 ;; --yes|-y) RAG_YES=1 ;; *) die "usage: ragctl models set-embeddings [--reindex] [--yes]" ;; esac; done
+      warn "Changing the embedding model means EVERY Document must be embedded again (ragctl models reindex)."
+      warn "Until then new uploads are refused and search uses keyword matching only."
       confirm "Continue?" || die "cancelled"
       CHAT_URL=$(env_get LLM__ENDPOINT) CHAT_KEY=$(env_get LLM__API_KEY) CHAT_SOURCE=current
       choose_endpoint embed
-      local dim; dim=$(probe_embedding_dimension "$EP_URL" "$EP_KEY" "$EP_MODEL") || die "could not reach $EP_URL/embeddings"
+      log "Detecting the embedding dimension of $EP_MODEL"
+      local dim; dim=$(probe_embedding_dimension_in_api "$EP_URL" "$EP_KEY" "$EP_MODEL") ||
+        die "could not reach $EP_URL/embeddings with model $EP_MODEL from the API container (nothing was changed)"
+      log "  $EP_MODEL produces ${dim}-dimensional vectors"
+      local same=0
+      [ "$EP_MODEL" = "$(env_get EMBEDDING__MODEL)" ] && [ "$dim" = "$(env_get EMBEDDING__DIMENSION)" ] && same=1
+      env_set EMBEDDING__PROVIDER openai-compatible
       env_set EMBEDDING__ENDPOINT "$EP_URL"; env_set EMBEDDING__API_KEY "$EP_KEY"
       env_set EMBEDDING__MODEL "$EP_MODEL"; env_set EMBEDDING__DIMENSION "$dim"
+      allow_endpoint_host "$EP_URL"
       dc up -d api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
-      cmd_models reindex ;;
+      if [ $same = 1 ]; then log "Same model and dimension as before ($EP_MODEL, $dim): no re-index needed"; return; fi
+      if [ $reindex = 1 ]; then cmd_models reindex; return; fi
+      warn "Embedding model set to $EP_MODEL ($dim dimensions). A RE-INDEX IS REQUIRED: health reports 'degraded',"
+      warn "uploads are refused and search uses keywords only until you run: sudo ragctl models reindex" ;;
     reindex)
       log "Re-embedding every Document with $(env_get EMBEDDING__MODEL); safe to re-run if interrupted"
       dc stop connector >/dev/null 2>&1 || true
@@ -731,7 +766,7 @@ cmd_models() {
       dc restart api; wait_healthy api 600 || die "the API did not restart (ragctl logs api)"
       [[ ",$(profiles)," == *",connector,"* ]] && dc up -d connector
       log "Re-index finished" ;;
-    *) die "usage: ragctl models show|check|set-chat|set-embeddings|reindex" ;;
+    *) die "usage: ragctl models show|check|set-chat|set-embeddings [--reindex]|reindex" ;;
   esac
 }
 
