@@ -31,6 +31,12 @@
 		}
 	}
 
+	# Short health URL for monitors and load balancers.
+	handle /health {
+		rewrite * /api/v1/health
+		reverse_proxy api:8000
+	}
+
 	handle /idp/* {
 		reverse_proxy keycloak:8080
 	}

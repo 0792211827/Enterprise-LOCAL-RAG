@@ -92,6 +92,11 @@ check_host() {
   local mem; mem=$(mem_mb)
   [ "$mem" -ge 3500 ] || die "needs at least 4 GB RAM (found ${mem} MB)"
   [ "$mem" -ge 7500 ] || warn "${mem} MB RAM: fine for small teams; 8 GB is recommended"
+  local cpus; cpus=$(nproc)
+  [ "$cpus" -ge 2 ] || die "needs at least 2 vCPU (found ${cpus})"
+  # A "30 GB" cloud disk reports a little under 30 GiB.
+  local disk_gb; disk_gb=$(df -Pk / | awk 'NR==2 {print int($2/1048576)}')
+  [ "$disk_gb" -ge 28 ] || die "needs a disk of at least 30 GB on / (found ${disk_gb} GB)"
   local free_gb; free_gb=$(df -Pk / | awk 'NR==2 {print int($4/1048576)}')
   [ "$free_gb" -ge 20 ] || die "needs at least 20 GB free disk on / (found ${free_gb} GB)"
 }
