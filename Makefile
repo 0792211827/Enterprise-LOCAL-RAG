@@ -107,7 +107,7 @@ start: ## Start all services
 start-hardened: ## Start with only the API/UIs published, on 127.0.0.1 (see compose.hardened.yml)
 	docker compose -f compose.yml -f compose.hardened.yml up --build -d
 
-telemetry-start: ## Start the optional telemetry stack (collector, Prometheus, Tempo, Grafana); see README, "Telemetry"
+telemetry-start: ## Start the optional telemetry stack (collector, Prometheus, Tempo, Grafana); see docs/telemetry.md
 	docker compose --profile telemetry up -d otel-collector prometheus tempo grafana
 
 telemetry-start-hardened: ## Same, with compose.hardened.yml: only Grafana is published, on RAG_BIND_ADDRESS (loopback by default)
@@ -203,7 +203,7 @@ reindex: ## Rebuild the chunk index (lucene engine / new embedding model) and sw
 uploads-cleanup: ## Remove stale files from the upload area older than DAYS
 	docker exec rag-api python -m src.cli.upload_cleanup $(if $(DAYS),--days $(DAYS)) $(if $(DRY_RUN),--dry-run)
 
-# Connectors mirror a source folder into a Knowledge Base (see README, "Connectors"). The job runs as its own
+# Connectors mirror a source folder into a Knowledge Base (see docs/connectors.md). The job runs as its own
 # command, in the rag-api container unless you use the `connectors` compose profile.
 #   make connectors                       list them and how their last run went
 #   make connector-sync NAME=hr-share     (or ALL=1; DRY_RUN=1 reports without changing anything)

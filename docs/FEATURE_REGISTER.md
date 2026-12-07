@@ -74,7 +74,7 @@ Not required (kept out): see §5.
 
 ### 3.4 Chat attachments: IMPLEMENTED (tickets 15, 17, 18)
 
-> Superseded by the build: see README "Employee chat". The notes below record the position before it was built.
+> Superseded by the build: see `docs/chat.md`. The notes below record the position before it was built.
 
 - `ChatMessage.content` is `str` (`schemas/api/domain.py:441-443`), so `/v1/chat/completions` cannot accept image or file parts. The only upload route is the admin KB document upload (`routers/documents.py`).
 - Prerequisites before building: a temp-file lifecycle (the current upload writes to `tempfile.gettempdir()/rag-uploads` with **no size cap, no type allowlist and no cleanup**), a supported-types decision, and the VLM question (the VLM provider is created at startup but is not used by the ingestion pipeline).

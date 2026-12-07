@@ -1,6 +1,6 @@
 # Deploying telemetry
 
-Telemetry is optional and off by default. This note is what an operator needs to know before turning it on in a real deployment; [the README](../../README.md#-telemetry) covers enabling it and reading the dashboards, and [the metrics catalogue](../telemetry-metrics.md) lists every metric.
+Telemetry is optional and off by default. This note is what an operator needs to know before turning it on in a real deployment; [the Telemetry guide](../telemetry.md) covers enabling it and reading the dashboards, and [the metrics catalogue](../telemetry-metrics.md) lists every metric.
 
 ## What runs
 
@@ -19,7 +19,7 @@ In the default stack every port is bound to `127.0.0.1`:
 
 To reach Grafana from other machines, put a reverse proxy in front of it rather than widening the binding. `make telemetry-start-hardened` (the `compose.hardened.yml` overlay) publishes nothing but Grafana, on `RAG_BIND_ADDRESS` (loopback unless you set it, as for the API), keeping the same password and no-anonymous-access settings.
 
-Prometheus and Tempo have no authentication of their own. They are reachable only on `rag-network` (and, for Prometheus, on loopback), the same trust boundary as OpenSearch and Redis; see "Production hardening" in the README.
+Prometheus and Tempo have no authentication of their own. They are reachable only on `rag-network` (and, for Prometheus, on loopback), the same trust boundary as OpenSearch and Redis; see [Hardening the development stack](hardening.md).
 
 ## The Grafana password is required
 
